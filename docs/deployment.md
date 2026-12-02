@@ -625,6 +625,9 @@ RCA 的 system prompt 是純 markdown，存在
   4. host 回 204 卻沒寫的三種情況，現在各記一行 WARNING（搜 host pod 的 log）：
      `skipped: sandbox not ready`、`skipped: no item for this sandbox`、
      `reconcile of item … refused`（工作目錄是空的、存檔不是，刪除不會套用到存檔）。
+  5. **`node_modules`、`.venv` 不在存檔裡**，每個新 sandbox 依 lock 檔重建（plan-host-persist-stamp
+     Part B）。所以 host 重啟不會讓它們「退回舊版」，只會讓下一次開啟多花一次安裝的時間；
+     `check_live.py` 比對時也排除它們，不會因此顯示「還沒備份」。
 - **pod 死了，正在回的 turn 怎麼辦（plan-graceful-shutdown P3/P4，只涵蓋 app 聊天）**：
   問題在 202 時就存好了，但回答它的 turn 是 pod 記憶體裡的 task。現在 **app 聊天**的每次
   send（`ChatSendService`）同時開一列耐久**認領**（`turn-claim`，帶完整 send 配方；**不含**

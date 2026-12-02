@@ -1,5 +1,7 @@
 # Plan: a packed copy of the archive for the reopen path (`<item>.pack.<gen>-<bytes>.tar`)
 
+> 被 #1043（plan-host-persist-stamp.md）推翻
+
 ## 問題（2026-10-06，master `2364e23d`）
 
 user 回報：一個 item 的沙盒被回收之後再開，「開不起來」。查下來是**慢**，不是壞：

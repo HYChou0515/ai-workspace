@@ -180,7 +180,9 @@ Participant 和 Collaborator 也都有（能聊天、能跑程式的人本來就
 
 !!! warning "`node_modules` 不會被保存"
 
-    鏡像的預設忽略清單有它（`sync/ignore.py`）。**這對執行期沒有影響**——頁面跑的是
+    鏡像的預設忽略清單有它（`sync/ignore.py`），hosted sandbox 的 NFS 存檔也排除它
+    （[plan-host-persist-stamp](plan-host-persist-stamp.md) P8：還原回來的 `node_modules` 記著上一個
+    sandbox 的 store 路徑，pnpm 會拒絕繼續）。**這對執行期沒有影響**——頁面跑的是
     `dist/` 裡的普通檔案，執行期不需要 `node_modules`。但 sandbox 被回收過之後，
     相依就不見了。所以重新建置這條路是**先 install 再 build**（有 lock 就
     `--frozen-lockfile`，沒有就寫一份出來）：熱的時候多花約一秒，冷的時候會自己長回來，
@@ -188,7 +190,9 @@ Participant 和 Collaborator 也都有（能聊天、能跑程式的人本來就
 
     **但是：`pnpm` 的 store 一定要和 item 目錄在同一個檔案系統。** pnpm 是用硬連結把
     store 連進 `node_modules` 的，跨檔案系統會靜默退化成整份複製（實測 `links=2`
-    vs `links=1`，兩種情況都不吭聲）。
+    vs `links=1`，兩種情況都不吭聲）。平台把 store 放在 sandbox 根目錄旁的
+    `.pnpm-store/<item>`（環境變數 `npm_config_store_dir`，優先於專案 `.npmrc`），和 item 目錄
+    同一個檔案系統；同一個 item 的下一個 sandbox 重建時直接從這裡連結，不必重新下載。
 
 ### 發布 WUI：先問別人怎麼用這一頁
 

@@ -3859,13 +3859,20 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
   資料都還在，按收起條上的按鈕就會畫出來。
 - 打開一個超過 2100 列的對話，看到收起條，按「↑ 再顯示更早的 1000 則」後剛才看的那則留在原位，就是新版（1101 到 2100 列的對話只會看到一個「顯示其餘 N 則」）。
 
-### 2026-12-02 · #1043 備份看得見：寫回留時間戳記、靜默略過記 WARNING、檢查腳本 {#pr-1043}
+### 2026-12-02 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、每個新 sandbox 重建 {#pr-1043}
 
-只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）。
+Part A（時間戳記、WARNING、檢查腳本）只影響 `sandbox.kind: http` + host 管的 NFS 存檔
+（`SANDBOX_HOST_NFS_ROOT`）。Part B（環境不備份、pnpm store、快取交接、`uv sync` 重試）影響
+hosted 與 `kind: local` 兩種 sandbox。
 
-**設定** — 沒有新 key，沒有開關。
+**設定** — 沒有新 key，沒有開關。既有的 uv 快取上限（host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES`、
+app 的 `sandbox.uv_cache_max_bytes`）現在也套用在新的 pnpm store 上，各自計算：有設上限的部署，
+磁碟用量的上界變成原本的兩倍。
 
 **資料** — 不用跑 migrate。
+- **`node_modules`、`.venv` 不再進 NFS 存檔**（任何深度、名稱比對，檔案或目錄都算）。既有存檔裡的那份
+  在各 item 下一次對帳（turn 結束、回收）時自動清掉，不需要手動處理；NFS 用量會隨之下降。
+  一個剛好**叫做** `node_modules` 或 `.venv` 的檔案也不再備份。
 
 **k8s · CI 側**（`rollout 順序`）：
 - **先滾 app，再滾 sandbox-host。** 新 host 會在 NFS 上寫 `<item>.persisted`；舊 app 刪除 item 時
@@ -3883,6 +3890,20 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
   持續出現的那個 sandbox 就是寫回一直沒成功的那個。
 - 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
   用法見 deployment.md 同一段。
+- **行為改變、沒有開關**：每個 item 部署後**第一次**開啟時，`node_modules` 不會回來，
+  `pnpm install`（含 WUI 的重新建置）要完整安裝一次，`.venv` 照舊由 `uv sync` 重建。
+  之後同一個 item 的 pnpm 套件從 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>` 重建，不必重新下載。
+  **為什麼**：還原回來的 pnpm `node_modules` 記著上一個 sandbox 的 store 絕對路徑，pnpm 會中止
+  （`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`）。**會被誤會成的症狀**：第一次開啟某個 WUI 的
+  item 時建置比平常久。
+- **行為改變、沒有開關**：環境變數 `npm_config_store_dir` 由平台設定，優先於專案 `.npmrc` 的
+  `store-dir`。專案裡 AI 寫的 `store-dir=/tmp/…` 從此不生效，不必逐一修改；`/tmp` 底下留下的
+  舊 store 可以手動刪。
+- **行為改變、沒有開關**：快取（uv、pnpm）的擁有者不是目前 sandbox 的 uid 時，exec 前整棵轉給它。
+  以前只改最上層，換了 uid 後 `uv sync` 會 `Permission denied`、擋住該 item 所有 exec，要手動刪快取；
+  上線後下一次 exec 會自己修好。
+- **行為改變、沒有開關**：`uv sync` 失敗時不讀快取重試一次；成功的話記一行 WARNING
+  `the sync failed and succeeded without the cache`——出現這行代表那個 item 的 uv 快取壞了。
 
 ---
 
