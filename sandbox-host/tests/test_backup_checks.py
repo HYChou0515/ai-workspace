@@ -1,0 +1,298 @@
+"""The operator's backup checks (docs/plan-host-persist-stamp.md P4).
+
+They run INSIDE a host pod as `python - < script`, stdlib only, so each test
+runs the script itself in a subprocess — against a fake host root, a fake NFS
+archive and a fake `/sandboxes` endpoint — exactly as an operator would.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from sandbox_host.nfs_archive import NfsArchive
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+TOKEN = "tk"
+
+# The checks compare trees with a REAL rsync (and the host's archive makes its
+# stamp and pack with one), so those tests are integration tests, like
+# test_nfs_archive_integration.py; the token and summarize tests run in CI.
+
+
+def _file(path: Path, text: str, mtime: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    os.utime(path, (mtime, mtime))
+
+
+class _Host:
+    """A fake `/sandboxes` that refuses a request without the token header."""
+
+    def __init__(self, listing: list[dict[str, object]]) -> None:
+        body = json.dumps({"sandboxes": listing}).encode()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
+                if self.headers.get("x-sandbox-host-token") != TOKEN:
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b"Invalid sandbox host token")
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://localhost:{self.server.server_port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+
+
+@pytest.fixture
+def host() -> Iterator[list[_Host]]:
+    made: list[_Host] = []
+    yield made
+    for h in made:
+        h.close()
+
+
+def _run(script: str, env: dict[str, str]) -> list[dict[str, object]]:
+    out = subprocess.run(
+        [sys.executable, "-"],
+        input=(SCRIPTS / script).read_text(),
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], **env},
+        check=True,
+    )
+    return [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_check_live_tells_each_sandbox_state_apart(tmp_path: Path, host: list[_Host]):
+    root, nfs = tmp_path / "root", tmp_path / "nfs"
+    # backed up: live == archive
+    _file(root / "r1/root/a.txt", "same", 1_000)
+    _file(nfs / "ok/a.txt", "same", 1_000)
+    (root / "r1/.ready").touch()
+    # unbacked: live is newer than the archive
+    _file(root / "r2/root/a.txt", "new", 2_000)
+    _file(nfs / "behind/a.txt", "old", 1_000)
+    (root / "r2/.ready").touch()
+    # would roll back: live is OLDER than the archive
+    _file(root / "r3/root/a.txt", "old", 1_000)
+    _file(nfs / "stale/a.txt", "newer", 2_000)
+    (root / "r3/.ready").touch()
+    # not ready: every persist of it is skipped
+    _file(root / "r4/root/a.txt", "x", 1_000)
+    _file(nfs / "unready/a.txt", "x", 1_000)
+    listing = [
+        {"remote_id": "r1", "item_id": "ok"},
+        {"remote_id": "r2", "item_id": "behind"},
+        {"remote_id": "r3", "item_id": "stale"},
+        {"remote_id": "r4", "item_id": "unready"},
+    ]
+    host.append(_Host(listing))
+    env = {
+        "SANDBOX_HOST_ROOT": str(root),
+        "SANDBOX_HOST_NFS_ROOT": str(nfs),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+        # a pod's proxy must not capture the call to its own host
+        "http_proxy": "http://127.0.0.1:9",
+    }
+    rows = {r["item"]: r for r in _run("check_live.py", env)}
+    assert (rows["ok"]["unbacked"], rows["ok"]["would_roll_back"]) == (0, 0)
+    assert rows["behind"]["unbacked"] == 1 and rows["behind"]["would_roll_back"] == 0
+    assert rows["stale"]["would_roll_back"] == 1 and rows["stale"]["unbacked"] == 0
+    assert [i for i, r in rows.items() if not r["ready"]] == ["unready"]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_check_live_reads_the_persist_stamp(tmp_path: Path, host: list[_Host]):
+    """How long ago the archive was last written, and whether THIS sandbox was
+    the one that wrote it: a peer's rid there is two live copies of one item."""
+    root, nfs = tmp_path / "root", tmp_path / "nfs"
+    for rid, item in (("r1", "mine"), ("r2", "peer"), ("r3", "never")):
+        _file(root / f"{rid}/root/a.txt", "x", 1_000)
+        _file(nfs / f"{item}/a.txt", "x", 1_000)
+        (root / f"{rid}/.ready").touch()
+    stamp = {"ts": "2026-12-02T00:00:00+00:00", "pod": "p", "delete": True, "reconciled": True}
+    (nfs / "mine.persisted").write_text(json.dumps({**stamp, "rid": "r1"}))
+    (nfs / "peer.persisted").write_text(json.dumps({**stamp, "rid": "someone-else"}))
+    host.append(
+        _Host(
+            [
+                {"remote_id": "r1", "item_id": "mine"},
+                {"remote_id": "r2", "item_id": "peer"},
+                {"remote_id": "r3", "item_id": "never"},
+            ]
+        )
+    )
+    env = {
+        "SANDBOX_HOST_ROOT": str(root),
+        "SANDBOX_HOST_NFS_ROOT": str(nfs),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    rows = {r["item"]: r for r in _run("check_live.py", env)}
+    assert rows["mine"]["last_writer"] == "r1" and rows["mine"]["last_writer_is_self"] is True
+    assert rows["peer"]["last_writer_is_self"] is False
+    assert isinstance(rows["mine"]["persisted_age_s"], int) and rows["mine"]["persisted_age_s"] > 0
+    assert rows["never"]["persisted_age_s"] is None and rows["never"]["last_writer"] is None
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+async def test_check_live_reads_the_stamp_the_host_actually_writes(
+    tmp_path: Path, host: list[_Host]
+):
+    """Parity: the stamp comes from the host's own NfsArchive, not a hand-written
+    copy of its format, so a field renamed on one side reddens here."""
+    root, nfs = tmp_path / "root", tmp_path / "nfs"
+    _file(root / "r1/root/a.txt", "x", 1_000)
+    (root / "r1/.ready").touch()
+    await NfsArchive(nfs).persist("item-1", root / "r1/root", delete=True, writer="r1")
+    host.append(_Host([{"remote_id": "r1", "item_id": "item-1"}]))
+    env = {
+        "SANDBOX_HOST_ROOT": str(root),
+        "SANDBOX_HOST_NFS_ROOT": str(nfs),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    (row,) = _run("check_live.py", env)
+    assert row["last_writer"] == "r1" and row["last_writer_is_self"] is True
+    age = row["persisted_age_s"]
+    assert isinstance(age, int) and 0 <= age < 60
+    assert (row["unbacked"], row["would_roll_back"]) == (0, 0)
+
+
+def test_check_live_without_the_token_reports_the_refusal(tmp_path: Path, host: list[_Host]):
+    host.append(_Host([]))
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path),
+        "CHECK_HOST_URL": host[0].url,
+    }
+    (row,) = _run("check_live.py", env)
+    assert row["status"] == 401 and "token" in str(row["body"])
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+async def test_check_packs_names_the_item_whose_pack_is_older_than_its_tree(tmp_path: Path):
+    """A reaped item reopens from its pack when one exists for the current
+    generation. A tree written past the pack WITHOUT a persist (a hand restore,
+    a manual rsync) leaves the pack current by name and stale by content: the
+    reopen brings the old workspace back. Packs come from the host's NfsArchive."""
+    nfs = tmp_path / "nfs"
+    archive = NfsArchive(nfs)
+    for item in ("fresh", "stale"):
+        ws = tmp_path / f"ws-{item}"
+        _file(ws / "a.txt", "x", 1_000)
+        await archive.persist(item, ws, delete=True, writer="r")
+        assert await archive.pack(item, ws)
+    pack = next(nfs.glob("stale.pack.*.tar"))
+    _file(nfs / "stale" / "edited-by-hand.txt", "y", pack.stat().st_mtime + 100)
+
+    *items, summary = _run("check_packs.py", {"SANDBOX_HOST_NFS_ROOT": str(nfs)})
+
+    assert [r["item"] for r in items] == ["stale"]
+    assert items[0]["newer_file_in_tree"] == "stale/edited-by-hand.txt"
+    assert summary == {"items_with_current_pack": 2, "pack_older_than_tree": 1}
+
+
+def _summarize(tmp_path: Path, rows: list[dict[str, object]]) -> dict[str, list[str]]:
+    """Run summarize.py over ``rows``; its output as {section title: lines}."""
+    (tmp_path / "live.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    out = subprocess.run(
+        [sys.executable, str(SCRIPTS / "summarize.py"), str(tmp_path / "live.jsonl")],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    sections: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        if line.startswith("== "):
+            sections[line.strip("= ")] = []
+        elif line.strip():
+            sections[list(sections)[-1]].append(line)
+    return sections
+
+
+def _row(pod: str, rid: str, item: str | None, **over: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "pod": pod,
+        "rid": rid,
+        "item": item,
+        "ready": True,
+        "unbacked": 0,
+        "unbacked_oldest_h": 0,
+        "would_roll_back": 0,
+        "samples": [],
+        "persisted_age_s": 3,
+        "last_writer": rid,
+        "last_writer_is_self": True,
+    }
+    return {**base, **over}
+
+
+def test_summarize_puts_each_problem_under_its_own_heading(tmp_path: Path):
+    sections = _summarize(
+        tmp_path,
+        [
+            _row("pod-a", "r1", "fine"),
+            _row("pod-a", "r2", "twice", would_roll_back=2),
+            _row("pod-b", "r3", "twice"),  # the same item, live on another pod
+            _row("pod-a", "r4", "older", would_roll_back=1),
+            _row("pod-a", "r5", "unready", ready=False),
+            _row("pod-a", "r6", "behind", unbacked=4, unbacked_oldest_h=9.5),
+            _row("pod-a", "r7", "other-writer", last_writer="rX", last_writer_is_self=False),
+            {"pod": "pod-a", "rid": "r8", "item": None, "ready": False},
+        ],
+    )
+
+    def items(title: str) -> list[str]:
+        return [line.split()[0] for line in sections[title] if not line.startswith(" ")]
+
+    assert items("more than one live sandbox for an item") == ["twice"]
+    assert items("would roll the archive back") == ["older"]
+    assert items("not ready") == ["unready"]
+    assert items("changes not backed up") == ["behind"]
+    assert items("archive last written by another sandbox") == ["other-writer"]
+    assert items("sandboxes with no item") == ["pod-a"]
+    assert sections["pods that could not be checked"] == []
+    assert not any("fine" in line for lines in sections.values() for line in lines)
+
+
+def test_summarize_names_a_pod_whose_check_failed(tmp_path: Path):
+    """A pod that answered 401 printed a row with no sandboxes in it. Counted as
+    "nothing wrong", a fleet where no pod could be asked reads as a healthy one."""
+    sections = _summarize(
+        tmp_path,
+        [
+            {"pod": "pod-a", "status": 401, "body": "Invalid sandbox host token"},
+            {"pod": "pod-b", "error": "SANDBOX_HOST_ROOT=None SANDBOX_HOST_NFS_ROOT=None"},
+            _row("pod-c", "r1", "fine"),
+        ],
+    )
+    failed = sections["pods that could not be checked"]
+    assert [line.split()[0] for line in failed] == ["pod-a", "pod-b"]
+    assert "401" in failed[0] and "SANDBOX_HOST_ROOT" in failed[1]
