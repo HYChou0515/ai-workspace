@@ -65,6 +65,15 @@ def _check_item(item_id: str) -> str:
 # devices/specials — but deliberately NOT owner/group (see module docstring).
 _RSYNC_FLAGS = "-rlptD"
 
+#: What the archive never holds, at any depth: environments, rebuilt from the
+#: lockfile in every new sandbox (docs/plan-host-persist-stamp.md P8). Restored,
+#: a pnpm `node_modules` names a store the new sandbox does not have and pnpm
+#: refuses to go on; a `.venv` names its old path in every script. Matched by
+#: NAME, file or dir, because tar (the pack) has no dirs-only exclude and the
+#: three copies must agree — a file literally named so is not backed up either.
+ENVIRONMENTS = ("node_modules", ".venv")
+_EXCLUDE = [f"--exclude={name}" for name in ENVIRONMENTS]
+
 _GEN_RE = re.compile(r"[0-9a-f]{32}")
 # `<item>.pack.<uuid>.tmp`: one per pack being written, so two never share one.
 _PACK_TMP_RE = re.compile(r"[0-9a-f]{32}\.tmp")
@@ -145,9 +154,12 @@ class NfsArchive:
                 item_id,
                 writer,
             )
-        argv = [self._rsync, _RSYNC_FLAGS]
+        argv = [self._rsync, _RSYNC_FLAGS, *_EXCLUDE]
         if reconcile:
-            argv.append("--delete")
+            # `--delete-excluded` too: an archive written before P8 still holds
+            # environments, and plain `--delete` leaves excluded paths alone
+            # (measured, V6). The reconcile is what clears them, no migration.
+            argv += ["--delete", "--delete-excluded"]
         # Trailing slashes: copy the CONTENTS of workspace_dir into the item dir.
         argv += [f"{workspace_dir}/", f"{dst}/"]
         await self._invoke(argv)
@@ -186,7 +198,18 @@ class NfsArchive:
             return False
         tmp = self._root / f"{item_id}.pack.{uuid.uuid4().hex}.tmp"
         rc, err = await self._run(
-            [self._tar, "--format=posix", "-C", str(workspace_dir), "-cf", str(tmp), "."]
+            [
+                self._tar,
+                "--format=posix",
+                # The live dir has its environments; a reopen from this pack
+                # skips rsync, so the pack must leave out what rsync does.
+                *_EXCLUDE,
+                "-C",
+                str(workspace_dir),
+                "-cf",
+                str(tmp),
+                ".",
+            ]
         )
         try:
             if rc != 0:
@@ -293,7 +316,9 @@ class NfsArchive:
         await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
         if self._pack and await self._restore_from_pack(item_id, target):
             return True
-        await self._invoke([self._rsync, _RSYNC_FLAGS, f"{src}/", f"{target}/"])
+        # Excluded here too: an archive no reconcile has cleaned since P8 still
+        # holds environments, and the first reopen after the deploy reads it.
+        await self._invoke([self._rsync, _RSYNC_FLAGS, *_EXCLUDE, f"{src}/", f"{target}/"])
         return True
 
     async def _restore_from_pack(self, item_id: str, target: Path) -> bool:

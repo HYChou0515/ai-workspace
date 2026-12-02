@@ -7,6 +7,7 @@ archive and a fake `/sandboxes` endpoint — exactly as an operator would.
 
 from __future__ import annotations
 
+import ast
 import http.server
 import json
 import os
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from sandbox_host.nfs_archive import NfsArchive
+from sandbox_host.nfs_archive import ENVIRONMENTS, NfsArchive
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 TOKEN = "tk"
@@ -182,6 +183,42 @@ async def test_check_live_reads_the_stamp_the_host_actually_writes(
     age = row["persisted_age_s"]
     assert isinstance(age, int) and 0 <= age < 60
     assert (row["unbacked"], row["would_roll_back"]) == (0, 0)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+async def test_check_live_leaves_out_what_the_archive_leaves_out(tmp_path: Path, host: list[_Host]):
+    """Parity, the host as the oracle: whatever the host's persist does not write
+    (environments, P8) the check must not count as "not backed up" — or every
+    sandbox with a `node_modules` reads as behind, forever."""
+    root, nfs = tmp_path / "root", tmp_path / "nfs"
+    ws = root / "r1" / "root"
+    for rel in ("app.py", "node_modules/a/index.js", "web/node_modules/b/i.js", ".venv/x"):
+        _file(ws / rel, "x", 1_000)
+    (root / "r1/.ready").touch()
+    await NfsArchive(nfs).persist("item-1", ws, delete=True, writer="r1")
+    host.append(_Host([{"remote_id": "r1", "item_id": "item-1"}]))
+    env = {
+        "SANDBOX_HOST_ROOT": str(root),
+        "SANDBOX_HOST_NFS_ROOT": str(nfs),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    (row,) = _run("check_live.py", env)
+    assert (row["unbacked"], row["would_roll_back"]) == (0, 0), row["samples"]
+
+
+def test_check_lives_copy_of_the_excludes_is_the_hosts():
+    """The CI half of the parity above (that one needs a real rsync): the script
+    cannot import the host, so its list is a copy, held here to the host's."""
+    tree = ast.parse((SCRIPTS / "check_live.py").read_text())
+    (copy,) = [
+        ast.literal_eval(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "EXCLUDE" for t in node.targets)
+    ]
+    assert copy == [f"--exclude={name}" for name in ENVIRONMENTS]
 
 
 def test_check_live_without_the_token_reports_the_refusal(tmp_path: Path, host: list[_Host]):

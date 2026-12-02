@@ -214,6 +214,49 @@ async def test_restore_builds_download_rsync_when_archive_exists(
     assert ws.is_dir()  # target created
 
 
+# P8 at the argv level, for CI: the real-rsync tests that prove these flags DO
+# what they claim are integration tests (test_nfs_archive_integration.py).
+_EXCLUDES = {"--exclude=node_modules", "--exclude=.venv"}
+
+
+@pytest.mark.parametrize("delete", [True, False])
+async def test_no_persist_writes_an_environment(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path, delete: bool
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("x")
+    await archive.persist("item-1", ws, delete=delete)
+    (argv,) = runner.calls
+    assert set(argv) >= _EXCLUDES
+    # Only a reconcile clears what an old archive holds: `--delete-excluded`
+    # implies `--delete`, so an additive checkpoint must never carry it.
+    assert ("--delete-excluded" in argv) is delete
+
+
+async def test_a_refused_reconcile_clears_nothing(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
+):
+    """The empty-source valve keeps the archive whole; `--delete-excluded` would
+    take part of it anyway."""
+    (tmp_path / "nfs" / "item-1").mkdir(parents=True)
+    (tmp_path / "nfs" / "item-1" / "precious.txt").write_text("x")
+    empty = tmp_path / "ws"
+    empty.mkdir()
+    await archive.persist("item-1", empty, delete=True)
+    (argv,) = runner.calls
+    assert "--delete" not in argv and "--delete-excluded" not in argv
+
+
+async def test_a_restore_brings_no_environment_back(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
+):
+    (tmp_path / "nfs" / "item-1").mkdir(parents=True)
+    await archive.restore("item-1", tmp_path / "ws")
+    (argv,) = runner.calls
+    assert set(argv) >= _EXCLUDES
+
+
 async def test_restore_is_a_noop_when_nothing_archived(
     archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
 ):

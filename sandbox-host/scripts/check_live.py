@@ -29,6 +29,11 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
+# What the host's archive never holds (sandbox_host.nfs_archive.ENVIRONMENTS):
+# a copy, because this runs against a host that may be another version.
+# tests/test_backup_checks.py holds it to the host's own persist.
+EXCLUDE = ["--exclude=node_modules", "--exclude=.venv"]
+
 root = os.environ.get("SANDBOX_HOST_ROOT")
 nfs = os.environ.get("SANDBOX_HOST_NFS_ROOT")
 url = os.environ.get("CHECK_HOST_URL", "http://localhost:8000")
@@ -73,7 +78,7 @@ for s in listing:
     if item:
         arch = f"{nfs}/{item}"
         r = subprocess.run(
-            ["rsync", "-rlptDn", "--out-format=%n", f"{live}/", f"{arch}/"],
+            ["rsync", "-rlptDn", *EXCLUDE, "--out-format=%n", f"{live}/", f"{arch}/"],
             capture_output=True,
             text=True,
         )
