@@ -215,6 +215,25 @@ async def exec_impl(ctx: RunContextWrapper[AgentToolContext], cmd: list[str]) ->
     return _exec_result_text(ctx.context, "exec", result, note=note)
 
 
+#: Where a setting has to live to outlast the sandbox (docs/plan-host-persist-stamp.md
+#: P10). Environments are rebuilt in every new sandbox and `~` starts empty, so
+#: a setting put there works once and is gone after a restart. One constant, so
+#: the live check (scripts/check_settings_survive_p10.py) measures exactly the
+#: text that ships. Asked to point pnpm at a mirror "so it still applies next
+#: time" (qwen3-14b, two rounds, 8 runs per arm): without it 2/8 kept it in the
+#: project — 5 ran `pnpm config set`, which writes `~`, 1 set nothing; with it,
+#: 8/8 wrote the project's `.npmrc`.
+EXEC_SETTINGS_LAST = (
+    "The workspace's files stay with it from one environment to the next; the "
+    "environment itself is rebuilt from the project's lock files each time it "
+    "starts, and `~` starts empty. So a setting that has to last goes in the "
+    "project's own files: `.npmrc` beside `package.json`, `pyproject.toml` or "
+    "`uv.toml`, `git config` without `--global`. Packages that have to last are "
+    "added with `uv add` or `pnpm add`, which record them in the lock."
+)
+exec_impl.__doc__ = (exec_impl.__doc__ or "").rstrip() + "\n\n    " + EXEC_SETTINGS_LAST + "\n"
+
+
 def _third_party_from_shell(
     actx: AgentToolContext, cmd: list[str], result: ExecResult
 ) -> str | None:

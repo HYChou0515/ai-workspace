@@ -139,7 +139,7 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 ### 2. pnpm store 依 item 固定（host，兩份 sandbox 程式同步）
 
 - 每次 exec 設 `npm_config_store_dir=<SANDBOX_HOST_ROOT>/.pnpm-store/<item key>`，和 uv 快取同一個形狀（`_cache_key`：就是 item id）。環境變數優先於 `.npmrc`，所以專案裡寫錯的 `store-dir` 會被蓋過。
-- 同時設 `npm_config_confirm_modules_purge=false`：沒有 TTY 的 sandbox 裡，「停下來問」等於失敗。有了第 1 點它平常用不到，是保險。
+- ~~同時設 `npm_config_confirm_modules_purge=false` 當保險~~ **不做**（user 2026-12-02，V1）：pnpm 10.15.0 不從環境變數、也不從專案 `.npmrc` 讀這個設定，只認命令列參數；平台包一層 `pnpm` 加參數是為了罕見情況多一個要維護的機制。觸發條件已被消除：P8 讓舊 `node_modules` 不再被還原，P7 讓 store 路徑固定（環境變數優先於 `.npmrc`，AI 寫的 `store-dir` 也改不動）。剩下的觸發只有「image 升級 pnpm 主版本時，sandbox 裡剛好有活著的 `node_modules`」。
 - jail 路徑（`kind: local` + `isolate`）：store 放 `/.home` 底下、跟 sandbox 一起消失，和 uv 快取在 jail 裡同一個取捨。
 - `sandbox-host/` 和 `src/workspace_app/sandbox/` 兩份 `local_process.py`／`isolated_process.py` 都要改（CLAUDE.md：兩份同步）。
 - 快取清理：`sweep_uv_cache` 那套（依大小上限、最久沒用的先清、正在用的不清）涵蓋 pnpm store，否則它無限長大。
@@ -172,6 +172,19 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 | V5 | uv 有「這一次不讀快取」的做法，而且壞掉的快取不會讓它在讀設定階段就失敗 | 真的 uv，用一個擁有者不對的快取重現線上的錯誤，再試重試的指令 |
 | V6 | rsync 的 `--exclude` ＋ `--delete-excluded` 對任何深度的 `node_modules/` 行為如預期，tar 的 `--exclude` 寫法等價 | 真的 rsync／tar（`test_nfs_archive_integration.py` 的寫法） |
 
+### 實測結果（2026-12-02，本機 pnpm 10.15.0、uv、rsync、GNU tar）
+
+| # | 結果 | 數字 |
+|---|---|---|
+| V1 | **一半不成立**。`npm_config_store_dir` 有效且優先於專案 `.npmrc`（✅）；但 `confirm-modules-purge=false` 從環境變數（`npm_config_`、`pnpm_config_`）**和專案 `.npmrc` 都讀不到**，只有命令列 `--config.confirm-modules-purge=false` 有效（❌）。user 線上那份 `.npmrc` 的這一行因此從未生效 | 五種管道各一次，對照組什麼都不設 |
+| V2 | 觸發條件重現（store 路徑一變，pnpm 就判定要刪掉重裝）；但本機沒有 TTY 時是跳出確認後卡住或直接結束，**不是**線上的 `ABORTED_REMOVE_MODULES_DIR_NO_TTY`——線上的 pnpm 版本不是 10.15.0（image 是 `pnpm@^10`） | — |
+| V3 | ✅ 有快取時重建是秒級 | pnpm（vite＋react，2,272 檔）：沒快取 1.9 s，store 滿、無 `node_modules` 0.43 s、下載 0；uv（numpy＋pandas，3,629 檔）：沒快取 1.1 s，快取滿、無 venv 0.04 s |
+| V4 | ✅ 整棵 chown 可接受，而且只有換 uid 那次才做 | 4.6 GB、371,266 個項目約 1.5 s |
+| V5 | ✅ 讀不了的快取讓 `uv sync --frozen --inexact` exit 2（`Permission denied (os error 13)`）；`--no-cache` 或換空快取重試都成功 | — |
+| V6 | ✅ 任何深度都排除、長得像的保留；**`--delete-excluded` 是必要的**（只有 `--delete` 時存檔裡既有的那份留著）；rsync 的 `node_modules/` 只配目錄、tar 連同名檔案也配——實作改成兩邊都用名稱比對 | — |
+
+另外量到、影響實作位置的一件事：**`uv cache prune` 會刪掉它不認得的子目錄**，所以 pnpm store 不能放進 uv 快取目錄，維持獨立的 `.pnpm-store/<item>`。
+
 ## 之後（不在這份計劃）
 
 - **路徑固定，再談全部備份**：讓同一個 item 的 sandbox 永遠出現在同一個路徑（線上開 jail——workspace 永遠是 `/root`、HOME 永遠是 `/.home`；或 sandbox 目錄改用 item 命名，但要重新設計 #366 的雙份競爭）。路徑固定之後，「item 裡的東西全部原樣回來」才是簡單而且不會錯的。
@@ -192,10 +205,10 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 | P4 | `sandbox-host/scripts/` 三支腳本＋pytest（subprocess 執行腳本本身、假的 host 目錄與 `/sandboxes` 服務） | 紅：四種狀態分得出；沒帶 `x-sandbox-host-token` 時假 host 拒絕；`http_proxy` 指向死位址仍能連到自己；stamp 由 host 真正的 `NfsArchive` 寫出再讀回（parity）；summarize 列出查詢失敗的 pod |
 | P5 | `docs/deployment.md` rollout 前確認備份的步驟；`docs/migrations.md` 一筆（行為改變、無 knob） | `mkdocs --strict`、`tests/docs/` |
 | P6 | host：快取交接——擁有者不對時整棵轉移 | 紅：兩個不同 uid 依序用同一個 item 的快取，第二個寫得進深層檔案；**突變**：改回只 chown 最上層，恰好紅這一條；擁有者沒變時不走整棵（對照組） |
-| P7 | host＋app 兩份 sandbox：pnpm store 依 item 固定、`confirm_modules_purge=false`；清理涵蓋 pnpm store | 紅：V2 的重現（真的 pnpm，integration）在沒設定時中止、設定後通過；exec 的環境帶這兩個變數（兩份程式各一條，parity）；sweep 清得掉沒在用的 store、不清正在用的 |
+| P7 | host＋app 兩份 sandbox：pnpm store 依 item 固定（`<root>/.pnpm-store/<item>`）；交接、交還、清理、`cache_keys_present` 涵蓋它。**不含** `confirm_modules_purge`（見設計 §2，V1） | 紅：真的 pnpm 經真的 exec 路徑（integration），同一個 item 的兩個 sandbox 記下同一個 store、就是平台給的那個（沒設時記成兩個）；兩份程式的 exec 環境都帶它、同一個 item 字串相同；換 uid 整棵轉移；最後一個 sandbox 結束時交還（host）；清理清得掉沒在用的、不清正在用的；準備失敗時不設、不出例外、有 log |
 | P8 | host：`node_modules/`、`.venv/` 不進存檔——persist／restore／pack 同一個常數；對齊時清掉存檔裡既有的；`check_live.py` 帶同一份排除 | 紅：persist 後存檔沒有它們（任何深度）；既有存檔對齊後被清掉；舊存檔還原不帶回；pack 不含；三處各自突變（拿掉排除）各恰好紅一條；腳本的清單與 host 常數的 parity |
 | P9 | app：`uv sync` 失敗時不讀快取重試一次 | 紅：第一次失敗、重試成功 → 不丟例外、有一行 WARNING；兩次都失敗 → `ProjectEnvError`；第一次就成功 → 只跑一次（對照組） |
-| P10 | app：`exec` 工具說明加上規則；live check | 對照組（沒有這句說明）不通過、有說明通過，才算量到東西 |
+| P10 | app：`exec` 工具說明加上規則（`tools.py` 的 `EXEC_SETTINGS_LAST`，live check 直接 import 它）；live check `scripts/check_settings_survive_p10.py` | 對照組（沒有這句說明）不通過、有說明通過，才算量到東西。**結果**（本機 qwen3-14b，兩輪、每組 8 次，要模型「讓 pnpm 改用 mirror，下次啟動還要有效」）：對照組 2/8 留在專案（5 次用 `pnpm config set` 寫進 `~`、1 次沒設定），有說明 8/8 寫進專案 `.npmrc`。單元測試守「說明真的送出去」，突變拿掉套用那一行恰好紅這一條 |
 | P11 | 文件：`docs/deployment.md`、使用者說明、`docs/migrations.md`；在 `plan-archive-pack.md` 標題下標註被本計劃推翻的決定（「還原整份存檔、不做排除」） | `mkdocs --strict`、`tests/docs/`（標註格式有守衛） |
 
 Part B 的每個 phase 動手前，先做完上面對應的 V 項。
@@ -216,6 +229,20 @@ Part B 的每個 phase 動手前，先做完上面對應的 V 項。
 
 # 執行狀態（2026-12-02）
 
-- P1–P3：已完成並 commit（branch `feat/host-persist-stamp`，`7048a24f`）。
-- P4：進行中，**未 commit**。`check_live.py`、`check_packs.py` 與它們的測試已通過；`summarize.py` 的兩個測試已寫好、**是紅的**，腳本還沒寫。
-- P5–P11：未開始。Part B 依 user 指示先只寫計劃，不動手。
+PR #1043（branch `feat/host-persist-stamp`）。P1–P11 全部完成，每個 phase 一個 commit：
+P1–P3 `7048a24f`、P4 `a1f839e2`、P5 `c5496216`、P6 `5170f573`、P7 `cc610c8b`、P8 `14b4ab71`、
+P9 `035a3d05`、P11 `69084e42`、P10 與這份狀態同一個 commit。V1–V6 的結果見上方「實測結果」；
+V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設計 §2）。
+
+**仍需要 user 在線上驗證的前提**（線上設定看不到，以下都是推論或 user 的口述，不是查證過的事實）：
+
+| 前提 | 影響哪裡 | 怎麼驗證 |
+|---|---|---|
+| 線上 host 是 host 管的 NFS 存檔（設了 `SANDBOX_HOST_NFS_ROOT`） | Part A 全部、P8 | host pod 裡 `printenv SANDBOX_HOST_NFS_ROOT` 有值；部署後 NFS 根目錄出現 `<item>.persisted` |
+| 線上 host 沒有 jail（CLAUDE.md #393 的描述） | P7 才有作用（jail 裡 HOME 本來就固定） | 部署後 sandbox 裡 `printenv npm_config_store_dir` 是 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>` |
+| host 驗證的 header 是 `x-sandbox-host-token`（user 說的） | `check_live.py` | 腳本不再回 401 |
+| host 的 label 是 `app=sandbox-host` | 檢查腳本的指令範例 | `kubectl get pods --show-labels` |
+| 有沒有設 uv 快取上限 | 有設的話，pnpm store 套用同一個上限、磁碟上界變兩倍 | host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` |
+| 線上 sandbox 的 pnpm 版本 | V2：本機 10.15.0 沒 TTY 時是卡住不是中止，線上報中止 → 版本不同 | sandbox 裡 `pnpm --version` |
+
+**不在這份計劃、但這次查到的**：範例 manifest 的 host `preStop` 用 `curl … /drain`，但 host image（`python3.12-bookworm-slim`，apt 沒裝 curl）沒有 curl，user 線上也看到「curl not found」——preStop 的 drain 一直沒跑（SIGTERM 那條路仍會 drain）。零星退回 7 天前的**根因仍未證實**，Part A 只讓下次發生時看得到。
