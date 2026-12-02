@@ -49,7 +49,13 @@ class _Recording:
         self.budgets.append(exec_timeout)
         self.envs.append(dict(env) if env else {})
         self.sinks.append(on_output)
-        return self._results.get(tuple(cmd), ExecResult(exit_code=0, stdout=b"ok"))
+        key = tuple(cmd)
+        # The retry without the cache (P9) answers like the first sync unless a
+        # test says otherwise: a failure the cache did not cause — no wheel, no
+        # uv, no lock — fails the same way twice. Only the cache case differs.
+        if key == (*_SYNC, "--no-cache") and key not in self._results:
+            key = tuple(_SYNC)
+        return self._results.get(key, ExecResult(exit_code=0, stdout=b"ok"))
 
     async def kill(self, handle) -> None:  # pragma: no cover
         return None
@@ -115,6 +121,65 @@ async def test_an_environment_that_cannot_be_prepared_stops_the_turn() -> None:
         await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
 
     assert "no wheel for this platform" in str(caught.value), "uv's own words must survive"
+
+
+_RETRY = (*_SYNC, "--no-cache")
+
+
+async def test_a_sync_the_cache_broke_is_retried_without_it(caplog) -> None:
+    """The cache outlives the sandbox, so anything wrong with it — an owner the
+    new uid cannot use, a half-written entry — failed every exec of the item,
+    with nothing short of an administrator deleting it (2026-12-02). A cache is
+    only there to be fast: a broken one costs one slow sync, not the item
+    (docs/plan-host-persist-stamp.md P9). Measured (V5): an unreadable cache
+    fails `uv sync --frozen --inexact` with exit 2, `--no-cache` then succeeds.
+    """
+    sb = _Recording(
+        present={"pyproject.toml"},
+        results={
+            tuple(_SYNC): ExecResult(
+                exit_code=2,
+                stderr=b"error: failed to open file `/c/sdists-v9/.git`: Permission denied",
+            ),
+            _RETRY: ExecResult(exit_code=0),
+        },
+    )
+
+    with caplog.at_level("WARNING"):
+        await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
+
+    assert [tuple(c) for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [tuple(_SYNC), _RETRY]
+    (line,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "Permission denied" in line, "the operator must still learn the cache is broken"
+
+
+async def test_a_sync_that_works_is_run_once(caplog) -> None:
+    """The retry is the failure path's alone: a working sync is not run twice,
+    and says nothing."""
+    sb = _Recording(present={"pyproject.toml"})
+
+    with caplog.at_level("WARNING"):
+        await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
+
+    assert [c for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [_SYNC]
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+async def test_a_failure_without_the_cache_is_the_one_reported() -> None:
+    """Both attempts failed: the reason an operator needs is the one left once
+    the cache is out of the picture."""
+    sb = _Recording(
+        present={"pyproject.toml"},
+        results={
+            tuple(_SYNC): ExecResult(exit_code=2, stderr=b"error: cache entry is corrupt"),
+            _RETRY: ExecResult(exit_code=2, stderr=b"error: index unreachable"),
+        },
+    )
+
+    with pytest.raises(ProjectEnvError) as caught:
+        await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
+
+    assert "index unreachable" in str(caught.value)
 
 
 async def test_preparing_the_environment_is_visible_while_it_happens() -> None:

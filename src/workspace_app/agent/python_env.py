@@ -144,6 +144,23 @@ async def ensure_project_env(
     # undo them. uv's own flag, so nothing here has to model the difference.
     result = await sandbox.exec(handle, _SYNC, on_output=on_output, exec_timeout=_SYNC_BUDGET)
     if result.exit_code != 0:
+        # Once more, NOT reading the cache (docs/plan-host-persist-stamp.md P9).
+        # The cache outlives the sandbox, so a broken one — an owner this uid
+        # cannot use, a half-written entry — otherwise failed every exec of the
+        # item until someone deleted it by hand. It is only there to be fast; a
+        # broken one costs one slow sync. A failure the cache did not cause
+        # fails again here and is raised below with the retry's own words.
+        first = ProjectEnvError(result)
+        result = await sandbox.exec(
+            handle, [*_SYNC, "--no-cache"], on_output=on_output, exec_timeout=_SYNC_BUDGET
+        )
+        if result.exit_code == 0:
+            logger.warning(
+                "python_env: the sync failed and succeeded without the cache - "
+                "the item's uv cache is likely broken: %s",
+                first,
+            )
+    if result.exit_code != 0:
         # uv creates the environment BEFORE it fails — a missing lock still
         # leaves a working interpreter with none of the packages. That
         # directory is exactly what the `python` shim probes, so leaving it
