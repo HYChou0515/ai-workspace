@@ -222,7 +222,10 @@ async def exec_impl(ctx: RunContextWrapper[AgentToolContext], cmd: list[str]) ->
 #: text that ships. Asked to point pnpm at a mirror "so it still applies next
 #: time" (qwen3-14b, two rounds, 8 runs per arm): without it 2/8 kept it in the
 #: project — 5 ran `pnpm config set`, which writes `~`, 1 set nothing; with it,
-#: 8/8 wrote the project's `.npmrc`.
+#: 8/8 wrote the project's `.npmrc`. That was the text before review rounds 2-3
+#: corrected it (node_modules is not reinstalled at start; `git config` dropped):
+#: on this text, one more round of 8 per arm gave 2/8 without it and 5/8 with it
+#: (1 wrote `~`, 2 set nothing).
 EXEC_SETTINGS_LAST = (
     "The workspace's files stay with it from one environment to the next; what "
     "is installed is rebuilt: the Python environment from the project's lock "
