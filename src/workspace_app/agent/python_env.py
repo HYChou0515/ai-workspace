@@ -11,14 +11,14 @@ from __future__ import annotations
 
 import logging
 
-from ..sandbox.protocol import EXIT_TIMED_OUT, ExecResult, OutputSink, Sandbox, SandboxHandle
+from ..sandbox.protocol import ExecResult, OutputSink, Sandbox, SandboxHandle
+from .exit_codes import NOT_FOUND, TIMEOUT
 
-#: The shell's "command not found": no uv to run, with or without a cache.
-_EXIT_NOT_FOUND = 127
-#: Failures a retry without the cache cannot fix — and the first costs: a sync
+#: Failures a retry without the cache cannot fix — no `uv` to run (127), and a
+#: timeout, which costs the most: a sync
 #: that ran out of `_SYNC_BUDGET` retried would hold the turn, and the item's
 #: env lock, for twice that (review round 1).
-_NOT_RETRIED = frozenset({EXIT_TIMED_OUT, _EXIT_NOT_FOUND})
+_NOT_RETRIED = frozenset({TIMEOUT, NOT_FOUND})
 
 logger = logging.getLogger(__name__)
 

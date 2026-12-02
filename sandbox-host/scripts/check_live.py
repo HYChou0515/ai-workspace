@@ -115,6 +115,7 @@ for s in listing:
             unbacked_oldest_h=round((now - min(m for _, m in newer)) / 3600, 1) if newer else 0,
             would_roll_back=len(older),
             samples=[p for p, _ in (older or newer)[:3]],
+            rsync_rc=r.returncode,
             rsync_err=r.stderr.strip()[:160],
         )
         try:
@@ -132,3 +133,7 @@ for s in listing:
                 last_writer_is_self=stamp.get("rid") == rid,
             )
     print(json.dumps(rec, ensure_ascii=False))
+
+# The closing row: only a pod that printed it was checked. A pod with no
+# sandboxes otherwise printed nothing, exactly like one whose exec never ran.
+print(json.dumps({"pod": pod, "checked": len(listing)}))

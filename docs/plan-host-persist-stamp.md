@@ -129,7 +129,7 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 
 ### 1. 環境目錄不進存檔（host）
 
-- 排除清單：任何深度的 `node_modules/` 和 `.venv/`。**只有這兩個**——`.git/` 等照舊備份（app 端舊 mirror 的 `DEFAULT_IGNORES` 排除更多，那是另一個用途，不沿用）。
+- 排除清單：任何深度、名字是 `node_modules` 或 `.venv` 的項目（比對名字，檔案或目錄都算，V6）。**只有這兩個**——`.git/` 等照舊備份（app 端舊 mirror 的 `DEFAULT_IGNORES` 排除更多，那是另一個用途，不沿用）。
 - 四個地方用**同一個常數**：`persist` 的 rsync、`restore` 的 rsync、打包檔的建立（tar `-cf`）和解開（tar `-xf`）。少一個就破功：打包檔帶著 `node_modules`，重開就把它解回來。解開那一處是 review 第 1 輪補的：部署前由舊 host 打的打包檔裡有環境，而且在下一次 persist 之前一直是「目前世代」，回收過的 item 第一次重開讀的正是它。
 - 對齊（`--delete`）時用 `--delete-excluded`：既有存檔裡的 `node_modules` 在下一次對齊時被清掉，不必另外寫搬遷。
 - `restore` 也排除：部署當下還沒對齊過的舊存檔，不會把舊的 `node_modules` 還原回來。
@@ -158,7 +158,7 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 
 ### 5. 讓 AI 知道規則（app）
 
-- `exec` 工具的說明加上（正面寫法）：專案檔（`.npmrc`、`pyproject.toml`／`uv.toml`、不加 `--global` 的 `git config`）跟著 item 保留；Python／Node 套件用 `uv add`／`pnpm add` 加進專案才會在下次重建時回來。
+- `exec` 工具的說明加上（正面寫法）：專案檔（`.npmrc`、`pyproject.toml`／`uv.toml`）跟著 item 保留（`git config` 不列：app 端 mirror 不存 `.git/`，review 第 3 輪）；Python／Node 套件用 `uv add`／`pnpm add` 加進專案才會在下次重建時回來。
 - 照 CLAUDE.md，要有 live check 或 `skill_eval` 的對照組證明模型真的照做。
 
 ## 動手前要先量／先驗的（都還沒做）

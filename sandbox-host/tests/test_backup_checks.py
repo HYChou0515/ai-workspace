@@ -84,7 +84,7 @@ def _a_moment_later() -> None:
     time.sleep(1.1)
 
 
-def _run(script: str, env: dict[str, str]) -> list[dict[str, object]]:
+def _run_raw(script: str, env: dict[str, str]) -> list[dict[str, object]]:
     out = subprocess.run(
         [sys.executable, "-"],
         input=(SCRIPTS / script).read_text(),
@@ -94,6 +94,16 @@ def _run(script: str, env: dict[str, str]) -> list[dict[str, object]]:
         check=True,
     )
     return [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+
+
+def _run(script: str, env: dict[str, str]) -> list[dict[str, object]]:
+    """The rows about sandboxes or errors; a completed check_live run's closing
+    `{"pod", "checked"}` row is checked for and dropped."""
+    rows = _run_raw(script, env)
+    if script == "check_live.py" and not any("error" in r or "status" in r for r in rows):
+        assert rows and rows[-1].get("checked") == len(rows) - 1, rows
+        rows = rows[:-1]
+    return rows
 
 
 @pytest.mark.integration
@@ -316,6 +326,8 @@ def test_summarize_puts_each_problem_under_its_own_heading(tmp_path: Path):
             _row("pod-a", "r6", "behind", unbacked=4, unbacked_oldest_h=9.5),
             _row("pod-a", "r7", "other-writer", last_writer="rX", last_writer_is_self=False),
             {"pod": "pod-a", "rid": "r8", "item": None, "ready": False},
+            {"pod": "pod-a", "checked": 7},
+            {"pod": "pod-b", "checked": 1},
         ],
     )
 
@@ -341,6 +353,7 @@ def test_summarize_names_a_pod_whose_check_failed(tmp_path: Path):
             {"pod": "pod-a", "status": 401, "body": "Invalid sandbox host token"},
             {"pod": "pod-b", "error": "SANDBOX_HOST_ROOT=None SANDBOX_HOST_NFS_ROOT=None"},
             _row("pod-c", "r1", "fine"),
+            {"pod": "pod-c", "checked": 1},
         ],
     )
     failed = sections["pods that could not be checked"]
@@ -439,3 +452,70 @@ def test_check_live_finds_the_hosts_default_root_when_none_is_set(
 
     assert "error" not in row, row
     assert row["ready"] is True, row
+
+
+def test_check_live_says_it_finished_even_with_no_sandboxes(tmp_path: Path, host: list[_Host]):
+    """A pod with no sandboxes printed nothing, exactly like a pod whose
+    `kubectl exec` never ran — so a missing pod read as a clean one (review
+    round 3). Every pod that finishes says so, with how many it checked."""
+    host.append(_Host([]))
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    rows = _run_raw("check_live.py", env)
+    assert rows == [{"pod": rows[0]["pod"], "checked": 0}], rows
+
+
+def test_summarize_lists_the_pods_that_finished_and_those_that_stopped(tmp_path: Path):
+    """Only a pod that printed its closing row was checked: the list is what the
+    operator holds against the number of host pods, and a pod that printed
+    sandboxes but never finished (a crash partway) could not be checked."""
+    sections = _summarize(
+        tmp_path,
+        [
+            _row("pod-a", "r1", "fine"),
+            {"pod": "pod-a", "checked": 1},
+            {"pod": "pod-b", "checked": 0},
+            _row("pod-c", "r2", "cut"),  # no closing row
+        ],
+    )
+    assert [line.split()[0] for line in sections["pods that finished the check"]] == [
+        "pod-a",
+        "pod-b",
+    ]
+    assert [line.split()[0] for line in sections["pods that could not be checked"]] == ["pod-c"]
+
+
+def test_summarize_names_a_sandbox_whose_dry_run_failed(tmp_path: Path):
+    """A failed rsync dry run lists nothing, which read as "nothing unbacked"."""
+    sections = _summarize(
+        tmp_path,
+        [
+            _row("pod-a", "r1", "broken", rsync_rc=23, rsync_err="rsync: link_stat failed"),
+            _row("pod-a", "r2", "fine", rsync_rc=0),
+            {"pod": "pod-a", "checked": 2},
+        ],
+    )
+    lines = sections["the comparison itself failed"]
+    assert [line.split()[0] for line in lines] == ["broken"]
+    assert "link_stat" in lines[0]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+async def test_check_live_reports_the_dry_runs_exit_code(tmp_path: Path, host: list[_Host]):
+    """The exit code is what `summarize.py` judges a failed comparison by."""
+    (tmp_path / "r1").mkdir()  # no root/ under it: the dry run cannot read it
+    (tmp_path / "r1" / ".ready").touch()
+    host.append(_Host([{"remote_id": "r1", "item_id": "it"}]))
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path / "nfs"),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    (row,) = _run("check_live.py", env)
+    assert row["rsync_rc"] not in (None, 0), row

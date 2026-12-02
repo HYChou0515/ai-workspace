@@ -623,9 +623,16 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONSAFEPATH"] = "1"
         # Nothing that points at the agent's environment: its PATH heads with a
-        # shim into the project venv, and these name that venv and uv's cache.
+        # shim into the project venv, and these name that venv, uv's cache and
+        # the item's pnpm store (0700 to the agent's uid: a tool would get EACCES).
         env["PATH"] = _TOOL_PATH
-        for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "SANDBOX_JAILBIN"):
+        for name in (
+            "VIRTUAL_ENV",
+            "UV_PROJECT_ENVIRONMENT",
+            "UV_CACHE_DIR",
+            "SANDBOX_JAILBIN",
+            "npm_config_store_dir",
+        ):
             env.pop(name, None)
         assert self._tool_gid is not None  # a tool uid exists only with a group
         wrapped = _setpriv_cgroup_argv(

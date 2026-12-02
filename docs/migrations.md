@@ -3862,7 +3862,8 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
 ### 2026-12-02 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、每個新 sandbox 重建 {#pr-1043}
 
 大部分只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）：時間戳記、
-WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受三項影響：`uv sync` 的重試、
+WARNING、檢查腳本、環境不進存檔。pnpm store 和快取交接則是每個 `kind: http` 的 host 都有，
+有沒有設 NFS 存檔都一樣。`kind: local` 只受三項影響：`uv sync` 的重試、
 `exec` 工具說明多一段，以及開了 isolation 時 uv 快取的整棵交接（只在 `uid_base`／`uid_range`
 改過、同一個 item 算出別的 uid 時才會發生）；它的 app 端 mirror 原本就不存 `node_modules`／`.venv`，
 HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
@@ -3908,6 +3909,7 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
   先看 host log 有沒有下一條的 WARNING。
 - **行為改變、沒有開關**：host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING：
   `skipped: sandbox not ready`、`skipped: no item for this sandbox`、`reconcile of item … refused`。
+  查法：`kubectl logs -n <ns> -l app=sandbox-host --since=1h | grep -E 'skipped: |reconcile of item'`
   **會被誤會成的症狀**：升級後 host log 突然多了這幾行。它們以前就在發生，只是沒出聲；
   持續出現的那個 sandbox 就是寫回一直沒成功的那個。
 - **行為改變、沒有開關**：每個 item 部署後**第一次**開啟時，`node_modules` 不會回來，`pnpm install`
@@ -3919,7 +3921,10 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
   （`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`）。**會被誤會成的症狀**：第一次開啟某個 WUI 的
   item 時建置比平常久。
 - **行為改變、沒有開關**：`npm_config_store_dir` 由平台設定，優先於專案 `.npmrc` 的 `store-dir`。
-  專案裡 AI 寫的 `store-dir=/tmp/…` 從此不生效，不必逐一修改；`/tmp` 底下留下的舊 store 可以手動刪。
+  專案裡 AI 寫的 `store-dir=/tmp/…` 從此不生效，不必逐一修改。`rollout 後`（可選）清掉留下的舊 store：
+  `kubectl exec -n <ns> <host-pod> -- sh -c 'du -sh /tmp/.pnpm-store /tmp/*/.pnpm-store 2>/dev/null'` 看大小，
+  確認後 `rm -rf` 那幾個路徑。**為什麼**：它們不再被任何 sandbox 用到，也不在任何快取上限的計算裡。
+  **不做的症狀**：host pod 的 `/tmp` 一直佔著那些空間，直到 pod 重建。
 - **行為改變、沒有開關**：快取（uv、pnpm）第一層的內容屬於別的 uid 時，exec 前整棵轉給目前的 uid。
   以前只改最上層，換了 uid 後 `uv sync` 會 `Permission denied`、擋住該 item 所有 exec，要手動刪快取；
   上線後下一次 exec 會自己修好。整棵轉一次的時間和快取大小成正比（實測 37 萬個項目約 1.5 秒），

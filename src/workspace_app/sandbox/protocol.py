@@ -156,11 +156,6 @@ class SandboxSpec:
     simply never called. See `Sandbox.expose_port`."""
 
 
-#: What a backend returns when it killed the command on its own deadline —
-#: `ExecResult.exit_code`'s documented convention, named once for every reader.
-EXIT_TIMED_OUT = 124
-
-
 @dataclass(frozen=True)
 class ExecResult:
     """Outcome of one `exec`. A non-zero `exit_code` is a normal result, not an

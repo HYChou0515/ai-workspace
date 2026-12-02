@@ -299,3 +299,21 @@ async def test_default_runner_raises_on_failure(tmp_path: Path):
     archive = NfsArchive(tmp_path / "nfs", rsync="false")  # always rc 1
     with pytest.raises(RsyncError):
         await archive.persist("item-1", ws, delete=False)
+
+
+@pytest.mark.parametrize("env", ["node_modules", ".venv"])
+async def test_a_source_holding_only_an_environment_is_empty_to_the_valve(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path, env: str
+):
+    """The archive never takes the environments (P8), so a working dir holding
+    only `.venv` transfers nothing — and `--delete` would then empty the archive.
+    To the #492 valve that source is as empty as an empty one (review round 3:
+    a silently-empty restore followed by `uv venv` wiped the archive)."""
+    archived = tmp_path / "nfs" / "item-1"
+    archived.mkdir(parents=True)
+    (archived / "precious.txt").write_text("hours of work")
+    ws = tmp_path / "ws"
+    (ws / env / "bin").mkdir(parents=True)
+    await archive.persist("item-1", ws, delete=True)
+    (argv,) = runner.calls
+    assert "--delete" not in argv

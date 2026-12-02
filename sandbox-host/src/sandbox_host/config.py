@@ -46,7 +46,9 @@ class SandboxHostSettings:
     """#674: how much disk third-party bundles may hold. None ⇒ no ceiling,
     and then nothing unreferenced is kept at all — with no bound, the cache
     cannot also serve as the shelf a rollback comes off."""
-    # #775: how much disk the per-item uv download caches may hold. None ⇒ no
+    # #775: how much disk the per-item uv download caches may hold — and,
+    # separately, the per-item pnpm stores (plan-host-persist-stamp P7): each
+    # root gets this ceiling on its own, so both together hold up to twice it. None ⇒ no
     # ceiling, and then nothing is evicted — the same thing "unset" means for
     # every other limit here. These live on the pod's own disk, which has no
     # declared ephemeral-storage limit, so leaving this unset trades a slow cold

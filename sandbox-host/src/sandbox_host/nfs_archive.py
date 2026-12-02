@@ -298,10 +298,13 @@ class NfsArchive:
 
     @staticmethod
     def _is_empty(path: Path) -> bool:
-        """True when ``path`` has no entries (or does not exist) — the guard basis
-        for refusing a destructive reconcile from a vanished/half-restored dir."""
+        """True when ``path`` has nothing the archive keeps (or does not exist) —
+        the guard basis for refusing a destructive reconcile from a vanished /
+        half-restored dir. The environments count as nothing: the archive never
+        takes them, so a dir holding only `.venv` transfers nothing and would
+        reconcile the archive to empty (review round 3)."""
         try:
-            return not any(path.iterdir())
+            return all(p.name in ENVIRONMENTS for p in path.iterdir())
         except FileNotFoundError:
             return True
 

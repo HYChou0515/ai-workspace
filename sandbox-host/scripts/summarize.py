@@ -10,6 +10,8 @@ Run on your own machine over what the pods printed (docs/plan-host-persist-stamp
 Every heading prints even when nothing is under it, so an empty section reads
 "checked, nothing found" — and a pod that could not be asked is its own section:
 counted as nothing wrong, a fleet where no pod answered would read as healthy.
+A pod whose `kubectl exec` never ran prints nothing at all, so the first section
+lists the pods that FINISHED: hold its count against the number of host pods.
 """
 
 import collections
@@ -34,13 +36,29 @@ def main(path: str) -> None:
         rows = [json.loads(line) for line in f if line.strip().startswith("{")]
     failed = [r for r in rows if "status" in r or "error" in r]
     sandboxes = [r for r in rows if "rid" in r]
+    finished = {r["pod"]: r["checked"] for r in rows if "checked" in r}
     by_item = _items(sandboxes)
     single = {item: rs[0] for item, rs in by_item.items() if len(rs) == 1}
+
+    # Hold this list against the number of host pods: a pod whose exec never ran
+    # printed nothing at all, so it can only show up as missing here.
+    print("== pods that finished the check ==")
+    for pod, n in finished.items():
+        print(f"{pod} {n} sandboxes")
 
     print("== pods that could not be checked ==")
     for r in failed:
         why = r.get("error") or f"HTTP {r['status']}: {r.get('body', '')}"
         print(f"{r.get('pod')} {why}")
+    # Printed sandboxes and then stopped (a crash partway): the rest are unknown.
+    for pod in dict.fromkeys(r["pod"] for r in sandboxes):
+        if pod not in finished:
+            print(f"{pod} stopped before finishing")
+
+    print("== the comparison itself failed ==")
+    for r in sandboxes:
+        if r.get("rsync_rc"):
+            print(f"{r.get('item')} {_sandbox(r)} rsync exit {r['rsync_rc']}: {r.get('rsync_err')}")
 
     print("== more than one live sandbox for an item ==")
     for item, rs in by_item.items():

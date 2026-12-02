@@ -602,7 +602,8 @@ RCA 的 system prompt 是純 markdown，存在
   （只加不刪）、turn 結束對齊、API 關機時的 `close_all`（上一條第 5 步）。所以：
   1. **先 rollout API，`kubectl rollout status` 等它換完，再 rollout sandbox-host。** 舊 API pod 的
      `close_all` 要寫進還活著的 host；兩邊同時重啟時，host 先走的那些 sandbox，`close_all` 拿到
-     `SandboxNotFound` 就跳過、不記 log。
+     `SandboxNotFound` 就跳過——API log 只留一行 `sandbox-http: POST /persist transport error`，
+     沒寫回的檔案不會有其他紀錄。
   2. **重啟 host 前確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
      腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
      只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：
@@ -618,13 +619,16 @@ RCA 的 system prompt 是純 markdown，存在
      需要它的是在 host 前面另外加了驗證的部署；不需要就不設，設了也無害。腳本連自己的
      `localhost:8000` 時刻意略過 pod 的 `http_proxy`。沒設 `SANDBOX_HOST_ROOT` 時，腳本和 host 一樣
      使用 `<tempdir>/sandbox-host`。
-     **乾淨**的意思：`summarize.py` 每一段都是空的，而且「pods that could not be checked」也是空的
-     （查不到的 pod 不算沒問題）；`check_packs.py` 最後一行 `pack_older_than_tree` 是 0。
+     **乾淨**的意思：「pods that finished the check」列出的 pod 數等於 `$PODS` 的數量（`kubectl exec`
+     根本沒跑起來的 pod 什麼都不會印，只能從這裡少一台看出來）；其他每一段都是空的，包括「pods that
+     could not be checked」（查不到的 pod 不算沒問題）和「the comparison itself failed」（比對失敗不算
+     沒有差異）；`check_packs.py` 最後一行 `pack_older_than_tree` 是 0。
      哪一段有東西就先別重啟 host，各段的意思見腳本開頭的說明。
   3. NFS 上每個 item 旁邊有 `<item>.persisted`：最後一次**成功**寫回的時間、寫入的 sandbox（rid）、
      host pod。`check_live.py` 會讀它（`persisted_age_s`、`last_writer_is_self`）。寫回失敗時它不變；
      `.gen` 的修改時間則是最後一次**開始**寫回。
-  4. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING（搜 host pod 的 log）：
+  4. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING
+     （`kubectl logs -n <ns> -l app=sandbox-host --since=1h | grep -E 'skipped: |reconcile of item'`）：
      `skipped: sandbox not ready`、`skipped: no item for this sandbox`（這兩種完全沒寫），以及
      `reconcile of item … refused`（工作目錄是空的、存檔不是：只做了只加不刪的複製，刪除沒有套用到存檔）。
   5. **`node_modules`、`.venv` 不在存檔裡**，新 sandbox 依 lock 檔重建（plan-host-persist-stamp
