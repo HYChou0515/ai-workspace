@@ -3859,6 +3859,31 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
   資料都還在，按收起條上的按鈕就會畫出來。
 - 打開一個超過 2100 列的對話，看到收起條，按「↑ 再顯示更早的 1000 則」後剛才看的那則留在原位，就是新版（1101 到 2100 列的對話只會看到一個「顯示其餘 N 則」）。
 
+### 2026-12-02 · #1043 備份看得見：寫回留時間戳記、靜默略過記 WARNING、檢查腳本 {#pr-1043}
+
+只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）。
+
+**設定** — 沒有新 key，沒有開關。
+
+**資料** — 不用跑 migrate。
+
+**k8s · CI 側**（`rollout 順序`）：
+- **先滾 app，再滾 sandbox-host。** 新 host 會在 NFS 上寫 `<item>.persisted`；舊 app 刪除 item 時
+  不認得這個檔，新 host + 舊 app 並存的期間刪掉的 item 會留下一個幾百 byte 的孤兒檔（無害，
+  可手動刪）。這也是 sandbox 不掉檔案的順序：host 關機不寫回，要讓舊 API pod 的 `close_all`
+  先寫進還活著的 host（見 [deployment.md §11](deployment.md)「rollout 會不會掉 sandbox 的檔案」）。
+
+**確認做完**（`rollout 後`）：
+- **行為改變、沒有開關**：host 每次寫回成功，NFS 根目錄上那個 item 旁邊會多一個
+  `<item>.persisted`（JSON：時間、寫入的 rid、host pod、是否對齊）。打開任一個 item、等一個 turn
+  結束，`ls -l $SANDBOX_HOST_NFS_ROOT/<item>.persisted` 的時間會更新。
+- **行為改變、沒有開關**：host 回 204 卻沒寫的三種情況，現在各記一行 WARNING：
+  `skipped: sandbox not ready`、`skipped: no item for this sandbox`、`reconcile of item … refused`。
+  **會被誤會成的症狀**：升級後 host log 突然多了這幾行。它們以前就在發生，只是沒出聲；
+  持續出現的那個 sandbox 就是寫回一直沒成功的那個。
+- 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
+  用法見 deployment.md 同一段。
+
 ---
 
 
