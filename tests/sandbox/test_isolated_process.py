@@ -549,3 +549,73 @@ async def test_a_dead_sandbox_does_not_de_own_this_backends_cache(isolated) -> N
     assert released == [], (
         f"nothing to hand back to: this backend's uid is a pure function of the item: {released}"
     )
+
+
+def _handover_sandbox(tmp_path, uid: int):
+    """A sandbox whose derived uid is ``uid`` (uid_range=1), recording every
+    per-entry chown. `_own_privately` and `_provision` are raw `os.chown`s that
+    only work non-root for the caller's own uid, so they are stubbed; the
+    handover under test goes through the `chown_runner` seam."""
+    chowns: list[tuple[Path, int]] = []
+    sb = IsolatedProcessSandbox(
+        root_dir=tmp_path / "sb",
+        cgroup_root=tmp_path / "cg",
+        uid_base=uid,
+        uid_range=1,
+        acl_runner=lambda argv: None,
+        chown_runner=lambda p, u: chowns.append((p, u)),
+    )
+    sb._own_privately = lambda path, uid: None  # ty: ignore[invalid-assignment]
+    sb._provision = lambda workspace, uid: None  # ty: ignore[invalid-assignment]
+    return sb, chowns
+
+
+async def test_a_cache_left_by_another_uid_is_handed_over_whole(tmp_path) -> None:
+    """The host twin's P6 fix (docs/plan-host-persist-stamp.md), kept in step.
+    Here the uid is a function of the item, so a cache changes owner only when
+    `uid_base`/`uid_range` change — and then it is the host's bug exactly:
+    owning only the top dir leaves `sdists-v9/.git` the old uid's."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    deep = cache / "sdists-v9" / ".git" / "HEAD"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("ref: refs/heads/main")
+    chowns.clear()
+
+    sb._exec_argv(h, ["true"])
+
+    assert {(deep, uid), (deep.parent, uid), (deep.parent.parent, uid)} <= set(chowns), chowns
+
+
+async def test_a_cache_already_owned_by_the_uid_is_not_walked(tmp_path) -> None:
+    sb, chowns = _handover_sandbox(tmp_path, os.getuid())
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    chowns.clear()
+
+    sb._exec_argv(h, ["true"])
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+
+
+async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_path) -> None:
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    outside = tmp_path / "not-the-cache"
+    (outside / "secret").mkdir(parents=True)
+    (outside / "secret" / "key").write_text("k")
+    (cache / "planted").symlink_to(outside / "secret")
+    chowns.clear()
+
+    sb._exec_argv(h, ["true"])
+
+    touched = [p for p, _ in chowns]
+    assert cache / "planted" in touched, "the link itself is the cache's"
+    landed = [Path(os.path.realpath(p.parent)) / p.name for p in touched]
+    assert not [p for p in landed if outside in p.parents], touched

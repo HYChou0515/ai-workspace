@@ -712,3 +712,87 @@ async def test_a_kill_that_fails_still_returns_the_uid_to_the_pool(tmp_path) -> 
         "and it must not have been freed BEFORE the cache was released — the "
         "whole reason P34 moved this call after `super().kill()`"
     )
+
+
+def _handover_sandbox(tmp_path, uid: int):
+    """A sandbox whose ONLY uid is ``uid``, recording every per-entry chown.
+
+    `_own_privately` and `_provision` are raw `os.chown`s that only work non-root
+    for the caller's own uid, so they are stubbed (as `_cache_sandbox` does);
+    the handover under test goes through the `chown_runner` seam."""
+    chowns: list[tuple[Path, int]] = []
+    sandbox = IsolatedProcessSandbox(
+        root_dir=tmp_path / "sb",
+        cgroup_root=tmp_path / "cg",
+        uid_min=uid,
+        uid_max=uid,
+        acl_runner=lambda argv: None,
+        chown_runner=lambda p, u: chowns.append((p, u)),
+    )
+    sandbox._own_privately = lambda path, uid: None  # ty: ignore[invalid-assignment]
+    sandbox._provision = lambda workspace, uid: None  # ty: ignore[invalid-assignment]
+    return sandbox, chowns
+
+
+async def test_a_cache_left_by_another_uid_is_handed_over_whole(tmp_path) -> None:
+    """The item's cache outlives the sandbox; the uid that filled it went back
+    to the pool. The next sandbox gets ANOTHER uid, and owning only the top dir
+    left everything inside it the old uid's:
+
+        failed to open …/.uv-cache/<item>/sdists-v9/.git: Permission denied
+
+    which is `uv sync` failing in front of every exec of the item, until an
+    administrator deleted the cache by hand (2026-12-02). The files here are the
+    caller's, the sandbox's uid is not, so the cache is exactly that leftover."""
+    uid = os.getuid() + 1
+    sandbox, chowns = _handover_sandbox(tmp_path, uid)
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    cache = Path(sandbox._exec_argv(handle, ["true"])[2]["UV_CACHE_DIR"])
+    deep = cache / "sdists-v9" / ".git" / "HEAD"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("ref: refs/heads/main")
+    chowns.clear()
+
+    sandbox._exec_argv(handle, ["true"])
+
+    assert {(deep, uid), (deep.parent, uid), (deep.parent.parent, uid)} <= set(chowns), chowns
+
+
+async def test_a_cache_already_owned_by_the_uid_is_not_walked(tmp_path) -> None:
+    """The handover walks the whole tree, so it must happen only when the owner
+    is wrong — not on every exec of an item that keeps its uid."""
+    sandbox, chowns = _handover_sandbox(tmp_path, os.getuid())
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    cache = Path(sandbox._exec_argv(handle, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    chowns.clear()
+
+    sandbox._exec_argv(handle, ["true"])
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+
+
+async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_path) -> None:
+    """The cache was writable by its last tenant, who could leave a link in it
+    pointing anywhere. Handing the cache over runs as root: following that link
+    would give the next tenant ownership of whatever it names."""
+    uid = os.getuid() + 1
+    sandbox, chowns = _handover_sandbox(tmp_path, uid)
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    cache = Path(sandbox._exec_argv(handle, ["true"])[2]["UV_CACHE_DIR"])
+    outside = tmp_path / "not-the-cache"
+    (outside / "secret").mkdir(parents=True)
+    (outside / "secret" / "key").write_text("k")
+    (cache / "planted").symlink_to(outside / "secret")
+    chowns.clear()
+
+    sandbox._exec_argv(handle, ["true"])
+
+    touched = [p for p, _ in chowns]
+    assert cache / "planted" in touched, "the link itself is the cache's"
+    # By where each path LANDS, not how it is spelled: walking through the link
+    # reports `cache/planted/key`, which reads as inside the cache and resolves
+    # to the file outside it — the one the chown would actually change.
+    landed = [Path(os.path.realpath(p.parent)) / p.name for p in touched]
+    assert not [p for p in landed if outside in p.parents], touched

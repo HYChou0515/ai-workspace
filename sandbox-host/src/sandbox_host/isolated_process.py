@@ -439,8 +439,26 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         `.home` has, for the same reason.
 
         0700 is what makes the key's guarantee real: a cache only the tenant
-        that filled it can read is the entire argument for keeping one."""
-        self._own_privately(cache, self._identities[handle.id].uid)
+        that filled it can read is the entire argument for keeping one.
+
+        A cache last filled under ANOTHER uid is handed over whole, not just its
+        top dir: everything inside is still that uid's, and `uv sync` died on
+        `sdists-v9/.git: Permission denied` in front of every exec of the item
+        (docs/plan-host-persist-stamp.md P6). Only when the owner is wrong — a
+        walk on every exec would be paid by items that kept their uid."""
+        uid = self._identities[handle.id].uid
+        if cache.lstat().st_uid != uid:
+            self._hand_over(cache, uid)
+        self._own_privately(cache, uid)
+
+    def _hand_over(self, root: Path, uid: int) -> None:
+        """Every entry under ``root`` to ``uid``. `os.walk` does not descend a
+        symlinked dir and `chown_runner` does not follow a link: a link the last
+        tenant planted pointing outside the cache changes owner itself, and
+        nothing it points at does."""
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in (*dirnames, *filenames):
+                self._chown_runner(Path(dirpath) / name, uid)
 
     def _release_cache(self, handle: SandboxHandle) -> None:
         """Hand the item's cache back to THIS SERVICE when its LAST sandbox ends.
