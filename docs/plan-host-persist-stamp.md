@@ -161,7 +161,7 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 - `exec` 工具的說明加上（正面寫法）：專案檔（`.npmrc`、`pyproject.toml`／`uv.toml`）跟著 item 保留（`git config` 不列：app 端 mirror 不存 `.git/`，review 第 3 輪）；Python／Node 套件用 `uv add`／`pnpm add` 加進專案才會在下次重建時回來。
 - 照 CLAUDE.md，要有 live check 或 `skill_eval` 的對照組證明模型真的照做。
 
-## 動手前要先量／先驗的（都還沒做）
+## 動手前要先量／先驗的（結果見下方「實測結果」）
 
 這些是推論，不是量過的事實。任何一項不成立就回來改設計，不硬做。
 
@@ -234,7 +234,7 @@ Part B 的每個 phase 動手前，先做完上面對應的 V 項。
 PR #1043（branch `feat/host-persist-stamp`）。P1–P11 全部完成。P1–P3 是同一個 commit（在
 這份計劃成形前寫的），之後每個 phase 一個：
 P1–P3 `7048a24f`、P4 `a1f839e2`、P5 `c5496216`、P6 `5170f573`、P7 `cc610c8b`、P8 `14b4ab71`、
-P9 `035a3d05`、P11 `69084e42`、P10 與這份狀態同一個 commit。V1–V6 的結果見上方「實測結果」；
+P9 `035a3d05`、P11 `69084e42`、P10 `0aa19161`；review 修正 `69607c44`（第 1 輪）、`e8907e95`（第 2 輪）、`bf9cc6e2`（第 3 輪）、P10 重量 `9f524a51`。V1–V6 的結果見上方「實測結果」；
 V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設計 §2）。
 
 **仍需要 user 在線上驗證的前提**（線上設定看不到，以下都是推論或 user 的口述，不是查證過的事實）：
@@ -242,7 +242,7 @@ V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設�
 | 前提 | 影響哪裡 | 怎麼驗證 |
 |---|---|---|
 | 線上 host 是 host 管的 NFS 存檔（設了 `SANDBOX_HOST_NFS_ROOT`） | Part A 全部、P8 | host pod 裡 `printenv SANDBOX_HOST_NFS_ROOT` 有值；部署後 NFS 根目錄出現 `<item>.persisted` |
-| 線上 host 沒有 jail（CLAUDE.md #393 的描述） | P7 才有作用（jail 裡 HOME 本來就固定） | 部署後 sandbox 裡 `printenv npm_config_store_dir` 是 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>` |
+| 線上 host 沒有 jail（CLAUDE.md #393 的描述） | P7 才有作用（jail 裡 HOME 本來就固定） | 部署後 sandbox 裡 `printenv npm_config_store_dir` 是 `<root>/.pnpm-store/<item>`（`<root>` 是 `SANDBOX_HOST_ROOT`，沒設時 `<tempdir>/sandbox-host`） |
 | host 驗證的 header 是 `x-sandbox-host-token`（user 說的） | `check_live.py` | 腳本不再回 401 |
 | host 的 label 是 `app=sandbox-host` | 檢查腳本的指令範例 | `kubectl get pods --show-labels` |
 | 有沒有設 uv 快取上限 | 有設的話，pnpm store 套用同一個上限、磁碟上界變兩倍；沒設的話 pnpm store 只增不減 | host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` |
@@ -256,5 +256,33 @@ V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設�
 連不到 host 時什麼都不印（印 error 列）；`check_packs.py` 用 mtime 抓不到備份還原與刪除（改用
 ctime、含目錄）；測試補對照組與 log 檢查；使用者說明（`help_content/getting-started.md`）補上
 「放棄的兩件事」；migrations 條目補指令與時機。
+
+**review 第 2 輪（`69607c44`）的發現與修正，`e8907e95`**：快取交接由上往下走，走到一半中斷後
+第一層已經轉好、下次就以為轉完了（改成由下往上、第一層最後轉；走的途中消失的項目略過）；P9 的
+重試讓既有的 CI 單元測試 `test_workflow_run_node_env.py` 變紅（它的替身只讓一模一樣的 `uv sync`
+失敗，改成所有 `uv sync` 都失敗）；`test_project_venv_shim.py` 是產生出來的一對，P7 的測試卻分別
+手改了兩邊（各搬到兩邊自己的 `test_pnpm_store.py`，產生器重新產生後和 master 一樣）；
+`check_live.py` 收到形狀不對的回應時什麼都不印、沒設 `SANDBOX_HOST_ROOT` 時每台都報錯（補上，
+預設根目錄以 host 為 oracle 做 parity）；「`node_modules` 在環境啟動時重新安裝」是錯的（只有
+`.venv` 會；`node_modules` 要 `pnpm install`）；沒設快取上限時 pnpm store 只增不減，migrations
+原本寫「不受影響」。
+
+**review 第 3 輪（`e8907e95`）的發現與修正，`bf9cc6e2`**：第三方工具的 exec 繼承了 agent 的
+pnpm store（0700，工具會 EACCES；拿掉）；#492 的空來源保護把只有 `.venv`／`node_modules` 的工作
+目錄當成非空，而那些不進存檔，對齊會把存檔清空（環境目錄算空）；`check_live.py` 沒有 sandbox 的
+pod 什麼都不印、和 exec 沒跑起來的 pod 分不出來（每台結尾印一列 `checked`，`summarize.py` 列出
+跑完的 pod 讓人和 pod 數比對；比對本身失敗另列一段）；`git config` 不加 `--global` 在 `kind: local`
+不會保留（app 端 mirror 不存 `.git/`，從說明拿掉）；124／127 只留 `agent/exit_codes.py` 一個名字。
+P10 在改正後的文字上重量：對照組 2/8、有說明 5/8（見 Phases 表 P10）。
+
+**三輪之後仍未處理、等 user 決定**（兩個都要換機制，超過三輪預算）：
+- P9 的 `uv sync --no-cache` 把下載暫存在 `$TMPDIR`，而兩份 isolated 都把 `TMPDIR` 設成 workspace：
+  重試中途被打斷（逾時、Stop、SIGTERM）時留下的 `.tmpXXXX` 會寫回存檔、算進額度。候選修法：
+  重試改用 workspace 外、用完即刪的空快取目錄（`--cache-dir`）。
+- 快取交接在 `_exec_argv`（同步）裡走整棵樹、卡住 host 的 event loop；host 的 uid pool 先發最近
+  釋放的 uid，重開時換 uid 是常態，所以不是罕見情況（本機量測：2 萬項約 0.4 秒、37 萬項約 2.5 秒）。
+  候選修法：搬到 async 路徑、用 `asyncio.to_thread` 跑。
+
+**CI**：每次推送觸發的 CI 都依「review 先、CI 後」取消了，最終 sha 上還沒跑。
 
 **不在這份計劃、但這次查到的**：範例 manifest 的 host `preStop` 用 `curl … /drain`，但 host image（`python3.12-bookworm-slim`，apt 沒裝 curl）沒有 curl，user 線上也看到「curl not found」——preStop 的 drain 一直沒跑（SIGTERM 那條路仍會 drain）。零星退回 7 天前的**根因仍未證實**，Part A 只讓下次發生時看得到。
