@@ -29,13 +29,15 @@ one place.
 
 - **檔案會保留**:工作區裡的檔案會一直跟著它,環境重新啟動也還在。
   Your workspace's files stay with it, across restarts of its environment.
-- **執行環境每次重新建立**:Python 套件(`.venv`)和 `node_modules` 會在環境啟動時,
-  依專案的 lock 檔重新安裝;`~` 底下的東西則從空的開始。所以要留下來的套件,請用
-  `uv add` 或 `pnpm add` 加進專案;要留下來的設定,請寫在專案自己的檔案裡
-  (`package.json` 旁的 `.npmrc`、`pyproject.toml`、不加 `--global` 的 `git config`)。
-  用 `uv pip install` 裝的、或直接改 `node_modules` 的內容,換一次環境就不見了。
-  The environment is rebuilt each time it starts: Python packages (`.venv`) and
-  `node_modules` are reinstalled from the project's lock files, and `~` starts
+- **裝上去的東西會重新建立**:環境啟動時,Python 套件(`.venv`)會依專案的 lock 檔重新安裝;
+  `node_modules` 則是在執行 `pnpm install` 時才會裝回來(WUI 的重新建置會自動執行);
+  `~` 底下的東西從空的開始。所以要留下來的套件,請用 `uv add` 或 `pnpm add` 加進專案;
+  要留下來的設定,請寫在專案自己的檔案裡(`package.json` 旁的 `.npmrc`、`pyproject.toml`、
+  不加 `--global` 的 `git config`)。用 `uv pip install` 裝的、或直接改 `node_modules`
+  的內容,換一次環境就不見了。
+  What is installed is rebuilt: when the environment starts, Python packages
+  (`.venv`) are reinstalled from the project's lock; `node_modules` comes back
+  when `pnpm install` runs (a WUI rebuild runs it for you); and `~` starts
   empty. Add packages you want to keep with `uv add` or `pnpm add`, and put
   settings in the project's own files (`.npmrc` beside `package.json`,
   `pyproject.toml`, `git config` without `--global`). Anything installed with

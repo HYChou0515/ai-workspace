@@ -4,7 +4,7 @@
 目前既看不到、也沒有一條一致的規則。
 
 - **Part A（P1–P5）**：寫回成功留時間戳記，靜默略過要出聲，檢查腳本進 repo。
-- **Part B（P6–P11）**：`node_modules`／`.venv` 這類環境不備份、每個新 sandbox 重建；快取跨 sandbox 交接要正確；快取壞了只會變慢。
+- **Part B（P6–P11）**：`node_modules`／`.venv` 這類環境不備份、新 sandbox 依 lock 檔重建（`.venv` 在環境啟動時，`node_modules` 在 `pnpm install` 時）；快取跨 sandbox 交接要正確；快取壞了只會變慢。
 
 ---
 
@@ -140,19 +140,20 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 
 - 每次 exec 設 `npm_config_store_dir=<SANDBOX_HOST_ROOT>/.pnpm-store/<item key>`，和 uv 快取同一個形狀（`_cache_key`：就是 item id）。環境變數優先於 `.npmrc`，所以專案裡寫錯的 `store-dir` 會被蓋過。
 - ~~同時設 `npm_config_confirm_modules_purge=false` 當保險~~ **不做**（user 2026-12-02，V1）：pnpm 10.15.0 不從環境變數、也不從專案 `.npmrc` 讀這個設定，只認命令列參數；平台包一層 `pnpm` 加參數是為了罕見情況多一個要維護的機制。觸發條件已被消除：P8 讓舊 `node_modules` 不再被還原，P7 讓 store 路徑固定（環境變數優先於 `.npmrc`，AI 寫的 `store-dir` 也改不動）。剩下的觸發只有「image 升級 pnpm 主版本時，sandbox 裡剛好有活著的 `node_modules`」。
-- jail 路徑（`kind: local` + `isolate`）：store 放 `/.home` 底下、跟 sandbox 一起消失，和 uv 快取在 jail 裡同一個取捨。
+- jail 路徑（host 開了 userns jail 時）：store 放 `/.home` 底下、跟 sandbox 一起消失，和 uv 快取在 jail 裡同一個取捨。
 - **只改 `sandbox-host/`**（review 第 1 輪推翻了原本「兩份都改」）：app 端（`kind: local`）的 sandbox 目錄就是 item 的（#345），HOME＝`{root}/{item}/.home`，pnpm 的預設 store 本來就依 item 固定。在那裡改成新路徑，反而讓部署當下還活著的每個 workspace 的 `node_modules` 一次性對不上新路徑，pnpm 卡在「要刪掉重裝嗎？」。app 端有一個測試釘住「不設」。快取交接（P6、第 1 輪修正後看第一層內容）兩份都有。
 - pnpm 的預設 store 不一定在 HOME：有 `PNPM_HOME`／`XDG_DATA_HOME` 時跟著它們走，而那裡若和專案不在同一個檔案系統，就改用專案檔案系統的根目錄（實測：開發機上的 pnpm 安裝程式設了 `PNPM_HOME`，沒有平台設定時兩個 sandbox 都記成 `/tmp/.pnpm-store`）。線上 host 的錯誤，代表那裡是「預設落在 per-sandbox 的 HOME」的情況——列在下方待驗證。
-- 快取清理：`sweep_uv_cache` 那套（依大小上限、最久沒用的先清、正在用的不清）涵蓋 pnpm store，否則它無限長大。
+- 快取清理：`sweep_uv_cache` 那套（依大小上限、最久沒用的先清、正在用的不清）涵蓋 pnpm store，否則它無限長大。**沒設上限時跟 uv 快取一樣不清**：pnpm store 以前跟著 sandbox 回收，現在依 item 留著，所以沒設上限的部署會多一份只增不減的快取（review 第 2 輪；migrations 的設定框寫明並建議設上限）。
 
 ### 3. 快取交接（host）
 
-- `_own_cache`：最上層目錄的擁有者**不是**現在的 uid 時，把**整個目錄樹**轉過去；擁有者沒變時和現在一樣只動最上層，平常沒有額外成本。uv 快取和 pnpm store 用同一段。
+- `_own_cache`：快取**第一層內容**裡有任何一項的擁有者不是現在的 uid 時，把**整個目錄樹**轉過去；都是現在的 uid 時只動最上層，平常只多一次 `scandir`。最上層目錄本身不算訊號：每次 exec 都會把它轉給現在的 uid（review 第 1 輪）。uv 快取和 pnpm store 用同一段，兩份都有。
+- 轉移**由下往上**走，第一層最後才轉：走到一半中斷（pod 死掉、出錯）時第一層還是舊 uid 的，下一次 exec 會重走；由上往下走的話，中斷後看起來已經轉完，深層的檔案永遠轉不過去（review 第 2 輪）。走的途中消失的項目略過，不中斷整次轉移。不跟著連結走，也不轉連結指向的東西。
 - `_release_cache`（最後一個 sandbox 結束時交還給服務）對 pnpm store 同樣適用。
 
 ### 4. 快取壞了只會變慢（app）
 
-- `ensure_project_env`：`uv sync` 失敗時，用不讀快取的方式重試一次；重試成功就繼續，並留一行 WARNING 指出是哪個 item 的快取有問題。兩次都失敗才丟 `ProjectEnvError`。
+- `ensure_project_env`：`uv sync` 失敗時，用不讀快取的方式重試一次；重試成功就繼續，並留一行 WARNING 指出是哪個 item 的快取有問題。兩次都失敗才丟 `ProjectEnvError`，錯誤訊息同時列出兩次的原因。逾時（124）和找不到 `uv`（127）不重試：那兩種不是快取造成的，重試只會讓失敗多等一次（review 第 1 輪）。
 - 目的：快取的任何問題（擁有權、損毀、寫到一半）的代價是慢一次，不是「整個 item 不能用、要管理員動手」。
 
 ### 5. 讓 AI 知道規則（app）
@@ -244,7 +245,7 @@ V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設�
 | 線上 host 沒有 jail（CLAUDE.md #393 的描述） | P7 才有作用（jail 裡 HOME 本來就固定） | 部署後 sandbox 裡 `printenv npm_config_store_dir` 是 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>` |
 | host 驗證的 header 是 `x-sandbox-host-token`（user 說的） | `check_live.py` | 腳本不再回 401 |
 | host 的 label 是 `app=sandbox-host` | 檢查腳本的指令範例 | `kubectl get pods --show-labels` |
-| 有沒有設 uv 快取上限 | 有設的話，pnpm store 套用同一個上限、磁碟上界變兩倍 | host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` |
+| 有沒有設 uv 快取上限 | 有設的話，pnpm store 套用同一個上限、磁碟上界變兩倍；沒設的話 pnpm store 只增不減 | host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` |
 | 線上 sandbox 的 pnpm 版本 | V2：本機 10.15.0 沒 TTY 時是卡住不是中止，線上報中止 → 版本不同 | sandbox 裡 `pnpm --version` |
 | 線上 host 的環境沒有 `PNPM_HOME`／`XDG_DATA_HOME` | 有的話，pnpm 的預設 store 本來就不在 per-sandbox 的 HOME，線上錯誤的成因要另找；P7 的修法照樣成立 | host pod 裡 `printenv PNPM_HOME XDG_DATA_HOME` |
 

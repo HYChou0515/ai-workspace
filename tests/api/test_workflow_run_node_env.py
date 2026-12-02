@@ -202,7 +202,11 @@ async def test_an_unpreparable_environment_fails_the_node_not_the_run(monkeypatc
     class _Unbuildable(_Declared):
         async def exec(self, handle, cmd, on_output=None, env=None, exec_timeout=None, tool=False):
             self.calls.append(list(cmd))
-            if cmd == _SYNC:
+            # EVERY `uv sync`, the retry without the cache included (P9 of
+            # docs/plan-host-persist-stamp.md): a missing lock is not the
+            # cache's doing, so the retry fails the same way. Matching only the
+            # first argv let the retry "succeed" and the node run unprepared.
+            if list(cmd[: len(_SYNC)]) == list(_SYNC):
                 return ExecResult(exit_code=2, stderr=b"error: no `uv.lock` found")
             return ExecResult(exit_code=0, stdout=b"")
 

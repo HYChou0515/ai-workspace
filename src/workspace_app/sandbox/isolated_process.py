@@ -426,10 +426,16 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         """Every entry under ``root`` to ``uid``. `os.walk` does not descend a
         symlinked dir and `chown_runner` does not follow a link: a link the last
         tenant planted pointing outside the cache changes owner itself, and
-        nothing it points at does."""
-        for dirpath, dirnames, filenames in os.walk(root):
+        nothing it points at does.
+
+        BOTTOM-UP, so the first level — what `_contents_owned_by_another` reads
+        — changes last: a walk cut short leaves that level the old uid's and
+        the next exec walks again (the host twin's review round 2). An entry
+        that vanished under the walk needs no owner, so it is skipped."""
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
             for name in (*dirnames, *filenames):
-                self._chown_runner(Path(dirpath) / name, uid)
+                with contextlib.suppress(FileNotFoundError):
+                    self._chown_runner(Path(dirpath) / name, uid)
 
     # NOTE: no `_release_cache` override here, deliberately — see the base
     # class's hook. This backend's uid is `uid_base + xxhash(item_id) %

@@ -224,12 +224,13 @@ async def exec_impl(ctx: RunContextWrapper[AgentToolContext], cmd: list[str]) ->
 #: project — 5 ran `pnpm config set`, which writes `~`, 1 set nothing; with it,
 #: 8/8 wrote the project's `.npmrc`.
 EXEC_SETTINGS_LAST = (
-    "The workspace's files stay with it from one environment to the next; the "
-    "environment itself is rebuilt from the project's lock files each time it "
-    "starts, and `~` starts empty. So a setting that has to last goes in the "
-    "project's own files: `.npmrc` beside `package.json`, `pyproject.toml` or "
-    "`uv.toml`, `git config` without `--global`. Packages that have to last are "
-    "added with `uv add` or `pnpm add`, which record them in the lock."
+    "The workspace's files stay with it from one environment to the next; what "
+    "is installed is rebuilt: the Python environment from the project's lock "
+    "when the environment starts, `node_modules` when `pnpm install` runs, and "
+    "`~` starts empty. So a setting that has to last goes in the project's own "
+    "files: `.npmrc` beside `package.json`, `pyproject.toml` or `uv.toml`, "
+    "`git config` without `--global`. Packages that have to last are added with "
+    "`uv add` or `pnpm add`, which record them in the lock."
 )
 exec_impl.__doc__ = (exec_impl.__doc__ or "").rstrip() + "\n\n    " + EXEC_SETTINGS_LAST + "\n"
 

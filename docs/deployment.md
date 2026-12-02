@@ -614,19 +614,22 @@ RCA 的 system prompt 是純 markdown，存在
      python3 summarize.py live.jsonl                                  # 在自己的電腦上跑
      kubectl exec -i -n <ns> <任一台 host pod> -- python - < check_packs.py
      ```
-     `HOST_TOKEN` 會以 `x-sandbox-host-token` header 送出（host 不驗證時多送一個 header 無害，
-     不需要就不設）。腳本連自己的 `localhost:8000` 時刻意略過 pod 的 `http_proxy`。
+     `HOST_TOKEN` 會以 `x-sandbox-host-token` header 送出。這個 repo 的 host 不檢查任何 header，
+     需要它的是在 host 前面另外加了驗證的部署；不需要就不設，設了也無害。腳本連自己的
+     `localhost:8000` 時刻意略過 pod 的 `http_proxy`。沒設 `SANDBOX_HOST_ROOT` 時，腳本和 host 一樣
+     使用 `<tempdir>/sandbox-host`。
      **乾淨**的意思：`summarize.py` 每一段都是空的，而且「pods that could not be checked」也是空的
      （查不到的 pod 不算沒問題）；`check_packs.py` 最後一行 `pack_older_than_tree` 是 0。
      哪一段有東西就先別重啟 host，各段的意思見腳本開頭的說明。
   3. NFS 上每個 item 旁邊有 `<item>.persisted`：最後一次**成功**寫回的時間、寫入的 sandbox（rid）、
      host pod。`check_live.py` 會讀它（`persisted_age_s`、`last_writer_is_self`）。寫回失敗時它不變；
      `.gen` 的修改時間則是最後一次**開始**寫回。
-  4. host 回 204 卻沒寫的三種情況，現在各記一行 WARNING（搜 host pod 的 log）：
-     `skipped: sandbox not ready`、`skipped: no item for this sandbox`、
-     `reconcile of item … refused`（工作目錄是空的、存檔不是，刪除不會套用到存檔）。
-  5. **`node_modules`、`.venv` 不在存檔裡**，每個新 sandbox 依 lock 檔重建（plan-host-persist-stamp
-     Part B）。所以 host 重啟不會讓它們「退回舊版」，只會讓下一次開啟多花一次安裝的時間；
+  4. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING（搜 host pod 的 log）：
+     `skipped: sandbox not ready`、`skipped: no item for this sandbox`（這兩種完全沒寫），以及
+     `reconcile of item … refused`（工作目錄是空的、存檔不是：只做了只加不刪的複製，刪除沒有套用到存檔）。
+  5. **`node_modules`、`.venv` 不在存檔裡**，新 sandbox 依 lock 檔重建（plan-host-persist-stamp
+     Part B；`.venv` 在環境啟動時由 `uv sync` 建，`node_modules` 在有人執行 `pnpm install`、例如 WUI
+     重新建置時才裝回來）。所以 host 重啟不會讓它們「退回舊版」，只會讓下一次用到時多花一次安裝的時間；
      `check_live.py` 比對時也排除它們，不會因此顯示「還沒備份」。
 - **pod 死了，正在回的 turn 怎麼辦（plan-graceful-shutdown P3/P4，只涵蓋 app 聊天）**：
   問題在 202 時就存好了，但回答它的 turn 是 pod 記憶體裡的 task。現在 **app 聊天**的每次

@@ -24,6 +24,7 @@ import json
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -34,13 +35,17 @@ from datetime import datetime
 # tests/test_backup_checks.py holds it to the host's own persist.
 EXCLUDE = ["--exclude=node_modules", "--exclude=.venv"]
 
-root = os.environ.get("SANDBOX_HOST_ROOT")
+# Unset, the host uses `<tempdir>/sandbox-host` (LocalProcessSandbox's default;
+# the shipped manifest sets no root), so the check must too.
+# tests/test_backup_checks.py holds this to the host's own default.
+root = os.environ.get("SANDBOX_HOST_ROOT") or os.path.join(tempfile.gettempdir(), "sandbox-host")
 nfs = os.environ.get("SANDBOX_HOST_NFS_ROOT")
 url = os.environ.get("CHECK_HOST_URL", "http://localhost:8000")
 pod = socket.gethostname()
-if not (root and nfs):
-    missing = f"SANDBOX_HOST_ROOT={root} SANDBOX_HOST_NFS_ROOT={nfs}"
-    print(json.dumps({"pod": pod, "error": missing}))
+if not nfs:
+    # No archive: nothing to compare a sandbox against, so this check does not
+    # apply to this host at all.
+    print(json.dumps({"pod": pod, "error": "SANDBOX_HOST_NFS_ROOT unset: no archive here"}))
     raise SystemExit(0)
 
 headers = {}
@@ -52,6 +57,8 @@ direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     resp = direct.open(urllib.request.Request(f"{url}/sandboxes", headers=headers), timeout=10)
     listing = json.load(resp)["sandboxes"]
+    if not isinstance(listing, list):
+        raise TypeError(f"`sandboxes` is a {type(listing).__name__}, not a list")
 except urllib.error.HTTPError as e:
     print(
         json.dumps(
@@ -64,10 +71,11 @@ except urllib.error.HTTPError as e:
         )
     )
     raise SystemExit(0) from None
-except (OSError, ValueError, KeyError) as e:
-    # Not reached, or not the answer expected (URLError is an OSError). Said on
-    # stdout like every other outcome: a pod that prints nothing is a pod the
-    # summary cannot list as unchecked.
+except (OSError, ValueError, KeyError, TypeError) as e:
+    # Not reached (URLError is an OSError), or an answer of the wrong shape (not
+    # JSON, not an object, no list of sandboxes). Said on stdout like every other
+    # outcome: a pod that prints nothing is a pod the summary cannot list as
+    # unchecked.
     print(json.dumps({"pod": pod, "error": f"{type(e).__name__}: {e}"}))
     raise SystemExit(0) from None
 

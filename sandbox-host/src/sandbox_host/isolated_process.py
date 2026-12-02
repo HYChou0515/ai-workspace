@@ -464,10 +464,18 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         """Every entry under ``root`` to ``uid``. `os.walk` does not descend a
         symlinked dir and `chown_runner` does not follow a link: a link the last
         tenant planted pointing outside the cache changes owner itself, and
-        nothing it points at does."""
-        for dirpath, dirnames, filenames in os.walk(root):
+        nothing it points at does.
+
+        BOTTOM-UP, so the first level — what `_contents_owned_by_another` reads
+        — changes last: a walk cut short (the pod dies, an error) leaves that
+        level the old uid's, and the next exec walks again. Top-down, a cut
+        walk looked finished for good (review round 2). An entry that vanished
+        under the walk (a sibling sandbox of the item removing a temp dir)
+        needs no owner, so it is skipped rather than ending the walk."""
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
             for name in (*dirnames, *filenames):
-                self._chown_runner(Path(dirpath) / name, uid)
+                with contextlib.suppress(FileNotFoundError):
+                    self._chown_runner(Path(dirpath) / name, uid)
 
     def _release_cache(self, handle: SandboxHandle) -> None:
         """Hand the item's cache back to THIS SERVICE when its LAST sandbox ends.

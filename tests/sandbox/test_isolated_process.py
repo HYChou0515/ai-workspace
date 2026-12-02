@@ -653,3 +653,51 @@ async def test_a_cache_handed_back_to_the_service_is_not_walked_when_its_content
     sb._exec_argv(h, ["true"])
 
     assert not [p for p, _ in chowns if cache in p.parents], chowns
+
+
+async def test_the_handover_reaches_the_first_level_last(tmp_path) -> None:
+    """Whether to hand over is read off the cache's FIRST level, so that level
+    must be the last thing changed: a walk cut short — the pod dies, an entry
+    vanishes under it — then leaves the first level the OLD uid's, and the next
+    exec walks again. Top-down, the first level went first, a cut walk looked
+    finished, and the deep entries stayed unusable for good (review round 2)."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9" / ".git" / "objects").mkdir(parents=True)
+    (cache / "sdists-v9" / ".git" / "objects" / "o").write_text("x")
+    (cache / "wheels-v5").mkdir()
+    chowns.clear()
+
+    sb._exec_argv(h, ["true"])
+
+    walked = [p for p, _ in chowns if cache in p.parents]
+    first_level = [i for i, p in enumerate(walked) if p.parent == cache]
+    deeper = [i for i, p in enumerate(walked) if p.parent != cache]
+    assert first_level and deeper
+    assert max(deeper) < min(first_level), walked
+
+
+async def test_an_entry_that_vanishes_mid_handover_does_not_stop_it(tmp_path) -> None:
+    """A second live sandbox of the item can remove a temp dir while the walk is
+    on it. What vanished needs no owner; the rest still does."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "gone").mkdir()
+    (cache / "kept").write_text("x")
+    seen: list[Path] = []
+
+    def runner(path: Path, owner: int) -> None:
+        if path.name == "gone":
+            raise FileNotFoundError(path)
+        seen.append(path)
+
+    sb._chown_runner = runner
+
+    env = sb._exec_argv(h, ["true"])[2]
+
+    assert Path(env["UV_CACHE_DIR"]) == cache, "a vanished entry must not cost the cache"
+    assert cache / "kept" in seen

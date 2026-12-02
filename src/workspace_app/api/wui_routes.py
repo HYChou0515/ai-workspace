@@ -63,9 +63,8 @@ from .wui_usage import WuiUsage
 
 logger = logging.getLogger(__name__)
 
-# What a backend returns when it killed the command on its own deadline: the
-# protocol's `EXIT_TIMED_OUT`, imported above.
-# Ours, for a stream that ended without the command reporting. The page needs a
+# Ours, for a stream that ended without the command reporting (a backend's own
+# deadline is the protocol's `EXIT_TIMED_OUT`). The page needs a
 # non-zero code to show a failure, and inventing `1` would read as "the build
 # failed" when what failed was reaching it.
 EXIT_STREAM_BROKE = -1

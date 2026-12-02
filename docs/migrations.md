@@ -3862,16 +3862,24 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
 ### 2026-12-02 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、每個新 sandbox 重建 {#pr-1043}
 
 大部分只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）：時間戳記、
-WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受兩項影響：`uv sync` 的重試，
-以及 `exec` 工具說明多一段；它的 app 端 mirror 原本就不存 `node_modules`／`.venv`，HOME 也本來
-就依 item 固定，所以不改 pnpm 的 store。
+WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受三項影響：`uv sync` 的重試、
+`exec` 工具說明多一段，以及開了 isolation 時 uv 快取的整棵交接（只在 `uid_base`／`uid_range`
+改過、同一個 item 算出別的 uid 時才會發生）；它的 app 端 mirror 原本就不存 `node_modules`／`.venv`，
+HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
 
 **設定** — 沒有新 key，沒有開關。
-- `rollout 前`：有設 host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` 的話，先確認 host pod 的磁碟餘量。
-  這個上限現在也套用在新的 pnpm store（`$SANDBOX_HOST_ROOT/.pnpm-store`）上，兩個根目錄**各自**計算，
-  所以兩種快取加起來的上界是原本的兩倍。
-  `kubectl exec -n <ns> <host-pod> -- sh -c 'printenv SANDBOX_HOST_UV_CACHE_MAX_BYTES; df -h "$SANDBOX_HOST_ROOT"'`
-  **漏做的症狀**：磁碟比預期多吃一份快取的量。沒設上限的部署不受影響（本來就不清）。
+- `rollout 前`：看 host 有沒有設 `SANDBOX_HOST_UV_CACHE_MAX_BYTES`，以及 host pod 的磁碟餘量。
+  ```bash
+  kubectl exec -n <ns> <host-pod> -- sh -c \
+    'printenv SANDBOX_HOST_UV_CACHE_MAX_BYTES; df -h "${SANDBOX_HOST_ROOT:-/tmp/sandbox-host}"'
+  ```
+  （沒設 `SANDBOX_HOST_ROOT` 時，host 用的是 `<tempdir>/sandbox-host`，通常就是 `/tmp/sandbox-host`。）
+  **為什麼**：pnpm 的 store 以前在每個 sandbox 自己的 HOME 裡、跟著 sandbox 回收；現在是依 item 保留
+  的 `<root>/.pnpm-store/<item>`，跟 uv 快取一樣跨 sandbox 留著，清理也跟 uv 快取同一套規則。
+  - **有設上限**：上限現在也套用在 pnpm store 上，兩個根目錄**各自**計算，兩種快取加起來的上界是原本的兩倍。
+  - **沒設上限**：跟 uv 快取一樣不清，每個用過 pnpm 的 item 會在 host 磁碟上留一份 store，只增不減。
+    建議設一個上限（同一個值會同時套用在 uv 快取和 pnpm store 上）。
+  **漏做的症狀**：host pod 的磁碟被快取慢慢吃滿；沒有宣告大小的 ephemeral disk 滿了時，kubelet 會驅逐 pod。
 
 **資料** — 不用跑 migrate，也不用手動清。
 - **`node_modules`、`.venv` 不再進 NFS 存檔，也不會從存檔或回收時的打包檔還原**（任何深度、
@@ -3895,14 +3903,18 @@ WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受�
 - **行為改變、沒有開關**：host 每次寫回成功，NFS 根目錄上那個 item 旁邊會有 `<item>.persisted`
   （JSON：時間、寫入的 rid、host pod、是否對齊）。打開任一個 item、等一個 turn 結束：
   `kubectl exec -n <ns> <host-pod> -- sh -c 'ls -l "$SANDBOX_HOST_NFS_ROOT"/*.persisted | head'`
-- **行為改變、沒有開關**：host 回 204 卻沒寫的三種情況，現在各記一行 WARNING：
+  **為什麼**：寫回成功本來不留任何紀錄，這個檔是判斷「存檔最後一次成功是何時、誰寫的」的唯一依據，
+  `check_live.py` 也讀它。**沒出現的症狀**：表示這台 host 還是舊版、或寫回一直沒成功——
+  先看 host log 有沒有下一條的 WARNING。
+- **行為改變、沒有開關**：host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING：
   `skipped: sandbox not ready`、`skipped: no item for this sandbox`、`reconcile of item … refused`。
   **會被誤會成的症狀**：升級後 host log 突然多了這幾行。它們以前就在發生，只是沒出聲；
   持續出現的那個 sandbox 就是寫回一直沒成功的那個。
 - **行為改變、沒有開關**：每個 item 部署後**第一次**開啟時，`node_modules` 不會回來，`pnpm install`
   （含 WUI 的重新建置）要完整安裝一次；`.venv` 照舊由 `uv sync` 重建。之後同一個 item 的 pnpm 套件
-  從 `$SANDBOX_HOST_ROOT/.pnpm-store/<item>` 重建，不必重新下載。在 sandbox 裡確認：
-  `printenv npm_config_store_dir` 是 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>`。
+  從 `<root>/.pnpm-store/<item>` 重建，不必重新下載（`<root>` 是 `SANDBOX_HOST_ROOT`，沒設時是
+  `<tempdir>/sandbox-host`）。在 sandbox 裡確認：`printenv npm_config_store_dir` 是
+  `<root>/.pnpm-store/<item>`。
   **為什麼**：還原回來的 pnpm `node_modules` 記著上一個 sandbox 的 store 絕對路徑，pnpm 會中止
   （`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`）。**會被誤會成的症狀**：第一次開啟某個 WUI 的
   item 時建置比平常久。
@@ -3914,7 +3926,8 @@ WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受�
   只在 uid 真的換了的那次發生。
 - **行為改變、沒有開關**：`uv sync` 失敗時不讀快取重試一次（逾時、找不到 uv 時不重試）。成功的話記一行
   WARNING `the sync failed and succeeded without the cache`——出現這行代表那個 item 的 uv 快取壞了；
-  兩次都失敗時，錯誤訊息會同時列出兩次的原因。
+  兩次都失敗時，錯誤訊息會同時列出兩次的原因。**會被誤會成的症狀**：環境準備失敗時，工具卡上
+  uv 的輸出出現兩遍、失敗也比以前慢（多跑了一次不讀快取的 sync）——那是重試，不是重複執行。
 - 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
   用法見 deployment.md 同一段。
 

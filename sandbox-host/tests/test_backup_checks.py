@@ -40,8 +40,8 @@ def _file(path: Path, text: str, mtime: float) -> None:
 class _Host:
     """A fake `/sandboxes` that refuses a request without the token header."""
 
-    def __init__(self, listing: list[dict[str, object]]) -> None:
-        body = json.dumps({"sandboxes": listing}).encode()
+    def __init__(self, listing: list[dict[str, object]], raw: bytes | None = None) -> None:
+        body = raw if raw is not None else json.dumps({"sandboxes": listing}).encode()
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
@@ -391,3 +391,51 @@ async def test_check_packs_sees_a_change_that_left_no_newer_mtime(tmp_path: Path
 
     assert [r["item"] for r in items] == ["item-1"], (change, items)
     assert summary["pack_older_than_tree"] == 1
+
+
+@pytest.mark.parametrize("raw", [b"[]", b'"busy"', b"not json", b'{"other": 1}'])
+def test_check_live_given_an_answer_it_cannot_read_still_says_so(
+    tmp_path: Path, host: list[_Host], raw: bytes
+):
+    """Valid JSON of the wrong shape raised a TypeError the catch did not name,
+    and the pod printed nothing again (review round 2). Every shape the host
+    could send gets a row naming what went wrong."""
+    host.append(_Host([], raw=raw))
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+    (row,) = _run("check_live.py", env)
+    assert "error" in row, row
+
+
+def test_check_live_finds_the_hosts_default_root_when_none_is_set(
+    tmp_path: Path, host: list[_Host], monkeypatch
+):
+    """`SANDBOX_HOST_ROOT` is optional and the shipped manifest does not set it:
+    the host then uses `<tempdir>/sandbox-host`. Without the same default the
+    check errored on every such pod, so "clean" could never be reached (review
+    round 2). Parity, the host as the oracle: the root the host computes is the
+    root the script reads."""
+    import tempfile
+
+    from sandbox_host.local_process import LocalProcessSandbox
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    root = Path(LocalProcessSandbox(root_dir=None)._root)
+    (root / "r1").mkdir(parents=True)
+    (root / "r1" / ".ready").touch()
+    host.append(_Host([{"remote_id": "r1", "item_id": None}]))
+    env = {
+        "TMPDIR": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path / "nfs"),
+        "CHECK_HOST_URL": host[0].url,
+        "HOST_TOKEN": TOKEN,
+    }
+
+    (row,) = _run("check_live.py", env)
+
+    assert "error" not in row, row
+    assert row["ready"] is True, row
