@@ -621,16 +621,35 @@ async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_pa
     assert not [p for p in landed if outside in p.parents], touched
 
 
-async def test_the_pnpm_store_is_handed_over_like_the_uv_cache(tmp_path) -> None:
-    uid = os.getuid() + 1
+async def test_a_cache_handed_back_to_the_service_is_not_walked_when_its_contents_fit(
+    tmp_path, monkeypatch
+) -> None:
+    """`_release_cache` gives the TOP of an item's cache back to the service on
+    its last kill, so the top's owner is wrong on EVERY reopen — judged by it,
+    the handover walked the whole tree each time (1.5 s for a 372k-entry cache,
+    on the event loop; review round 1). What says whether the contents fit is
+    the contents: when the first level already belongs to this uid (the pool
+    handed the same one back), only the top is re-owned.
+
+    Non-root, the top cannot really be another owner's, so its `lstat` alone is
+    made to say so; everything under it is real and the caller's."""
+    uid = os.getuid()
     sb, chowns = _handover_sandbox(tmp_path, uid)
     h = await sb.create(SandboxSpec(), sandbox_id="item-a")
-    store = Path(sb._exec_argv(h, ["true"])[2]["npm_config_store_dir"])
-    deep = store / "v10" / "files" / "00" / "blob"
-    deep.parent.mkdir(parents=True)
-    deep.write_text("x")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    real_lstat = Path.lstat
+
+    def top_is_the_services(self, *a, **k):
+        st = real_lstat(self, *a, **k)
+        if self == cache:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, *st[5:10]))
+        return st
+
+    monkeypatch.setattr(Path, "lstat", top_is_the_services)
     chowns.clear()
 
     sb._exec_argv(h, ["true"])
 
-    assert (deep, uid) in chowns, chowns
+    assert not [p for p, _ in chowns if cache in p.parents], chowns

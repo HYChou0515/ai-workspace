@@ -40,7 +40,7 @@ from specstar.types import ResourceIDNotFoundError, ResourceIsDeletedError
 from ..agent.context import AgentToolContext
 from ..apps.catalog import finalize_tool_grants
 from ..apps.subagents import SubagentDef
-from ..sandbox.protocol import ExecResult, Sandbox, SandboxSpec
+from ..sandbox.protocol import EXIT_TIMED_OUT, ExecResult, Sandbox, SandboxSpec
 from ..tooling.external import ExternalTools
 from ..tooling.registry import (
     THIRD_PARTY_SEP,
@@ -63,9 +63,8 @@ from .wui_usage import WuiUsage
 
 logger = logging.getLogger(__name__)
 
-# What a backend returns when it killed the command on its own deadline
-# (`ExecResult.exit_code`'s documented convention).
-EXIT_TIMED_OUT = 124
+# What a backend returns when it killed the command on its own deadline: the
+# protocol's `EXIT_TIMED_OUT`, imported above.
 # Ours, for a stream that ended without the command reporting. The page needs a
 # non-zero code to show a failure, and inventing `1` would read as "the build
 # failed" when what failed was reaching it.

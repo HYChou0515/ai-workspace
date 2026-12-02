@@ -334,8 +334,11 @@ class NfsArchive:
         pack = await asyncio.to_thread(self._whole_pack, item_id, gen)
         if pack is None:
             return False
+        # Excluded on the way OUT too: a pack an old host made before P8 holds
+        # environments and stays current until the item's next persist — so the
+        # first reopen after the deploy, of an item reaped before it, reads one.
         rc, err = await self._run(
-            [self._tar, "-C", str(target), "-xf", str(pack), "--no-same-owner"]
+            [self._tar, *_EXCLUDE, "-C", str(target), "-xf", str(pack), "--no-same-owner"]
         )
         if rc == 0:
             return True

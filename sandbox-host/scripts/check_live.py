@@ -64,6 +64,12 @@ except urllib.error.HTTPError as e:
         )
     )
     raise SystemExit(0) from None
+except (OSError, ValueError, KeyError) as e:
+    # Not reached, or not the answer expected (URLError is an OSError). Said on
+    # stdout like every other outcome: a pod that prints nothing is a pod the
+    # summary cannot list as unchecked.
+    print(json.dumps({"pod": pod, "error": f"{type(e).__name__}: {e}"}))
+    raise SystemExit(0) from None
 
 now = time.time()
 for s in listing:

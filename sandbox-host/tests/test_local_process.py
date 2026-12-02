@@ -1347,6 +1347,38 @@ async def test_pnpm_in_two_sandboxes_of_one_item_records_one_store(tmp_path):
     Two sandboxes of one item have different HOMEs; they must still record the
     same store — the one the platform names, not pnpm's HOME default."""
     sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    recorded = await _stores_pnpm_records_in_two_sandboxes(sb)
+
+    assert recorded[0] == recorded[1], recorded
+    assert str(tmp_path / "sb" / ".pnpm-store" / "item-a") in recorded[0], recorded
+
+
+@pytest.mark.skipif(shutil.which("pnpm") is None, reason="pnpm not installed")
+async def test_without_the_items_store_pnpm_records_one_per_sandbox(tmp_path, monkeypatch):
+    """The control for the test above: with the item's store unpreparable,
+    nothing is named and pnpm falls back to its default — and the two sandboxes
+    record TWO stores. So "one store" above is the env var's doing, not the
+    fixture's (review round 1).
+
+    pnpm's default follows `PNPM_HOME` / `XDG_DATA_HOME` when set, else HOME —
+    and when that is on another filesystem than the project, the root of the
+    project's filesystem instead (measured: on a developer machine, whose pnpm
+    installer sets PNPM_HOME, this test saw `/tmp/.pnpm-store` in BOTH
+    sandboxes). A host with neither set and HOME beside the workspace gets the
+    per-sandbox path, which is the production failure; the exec inherits the
+    host's env, so they are removed here to be that host."""
+    monkeypatch.delenv("PNPM_HOME", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    (tmp_path / "sb" / ".pnpm-store").mkdir(parents=True)
+    (tmp_path / "sb" / ".pnpm-store" / "item-a").write_text("in the way")
+
+    recorded = await _stores_pnpm_records_in_two_sandboxes(sb)
+
+    assert recorded[0] != recorded[1], recorded
+
+
+async def _stores_pnpm_records_in_two_sandboxes(sb: LocalProcessSandbox) -> list[str]:
     recorded = []
     for _ in range(2):
         h = await sb.create(SandboxSpec(), item_id="item-a")
@@ -1358,6 +1390,4 @@ async def test_pnpm_in_two_sandboxes_of_one_item_records_one_store(tmp_path):
         modules_yaml = Path(sb._require(h)) / "root" / "p" / "node_modules" / ".modules.yaml"
         lines = modules_yaml.read_text().splitlines()
         recorded.append(next(line for line in lines if line.startswith("storeDir:")))
-
-    assert recorded[0] == recorded[1], recorded
-    assert str(tmp_path / "sb" / ".pnpm-store" / "item-a") in recorded[0], recorded
+    return recorded

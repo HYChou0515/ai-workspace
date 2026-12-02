@@ -444,12 +444,21 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         A cache last filled under ANOTHER uid is handed over whole, not just its
         top dir: everything inside is still that uid's, and `uv sync` died on
         `sdists-v9/.git: Permission denied` in front of every exec of the item
-        (docs/plan-host-persist-stamp.md P6). Only when the owner is wrong — a
-        walk on every exec would be paid by items that kept their uid."""
+        (docs/plan-host-persist-stamp.md P6). Only when the CONTENTS are another
+        uid's, read off the first level: the top is no signal, because
+        `_release_cache` gives it back to the service on every last kill, and
+        judged by it every reopen walked the whole tree on the event loop
+        (review round 1). When the pool hands the same uid back, nothing walks."""
         uid = self._identities[handle.id].uid
-        if cache.lstat().st_uid != uid:
+        if self._contents_owned_by_another(cache, uid):
             self._hand_over(cache, uid)
         self._own_privately(cache, uid)
+
+    @staticmethod
+    def _contents_owned_by_another(cache: Path, uid: int) -> bool:
+        """Does anything at the cache's first level belong to someone else?"""
+        with os.scandir(cache) as entries:
+            return any(e.stat(follow_symlinks=False).st_uid != uid for e in entries)
 
     def _hand_over(self, root: Path, uid: int) -> None:
         """Every entry under ``root`` to ``uid``. `os.walk` does not descend a

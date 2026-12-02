@@ -190,9 +190,10 @@ Participant 和 Collaborator 也都有（能聊天、能跑程式的人本來就
 
     **但是：`pnpm` 的 store 一定要和 item 目錄在同一個檔案系統。** pnpm 是用硬連結把
     store 連進 `node_modules` 的，跨檔案系統會靜默退化成整份複製（實測 `links=2`
-    vs `links=1`，兩種情況都不吭聲）。平台把 store 放在 sandbox 根目錄旁的
-    `.pnpm-store/<item>`（環境變數 `npm_config_store_dir`，優先於專案 `.npmrc`），和 item 目錄
-    同一個檔案系統；同一個 item 的下一個 sandbox 重建時直接從這裡連結，不必重新下載。
+    vs `links=1`，兩種情況都不吭聲）。hosted sandbox 上，平台把 store 放在
+    `$SANDBOX_HOST_ROOT/.pnpm-store/<item>`（環境變數 `npm_config_store_dir`，優先於專案
+    `.npmrc`），和 sandbox 目錄同一個檔案系統；同一個 item 的下一個 sandbox 重建時直接從這裡
+    連結，不必重新下載。`kind: local` 的 HOME 本來就依 item 固定，pnpm 自己的預設位置就夠了。
 
 ### 發布 WUI：先問別人怎麼用這一頁
 

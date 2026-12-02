@@ -3861,49 +3861,62 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
 
 ### 2026-12-02 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、每個新 sandbox 重建 {#pr-1043}
 
-Part A（時間戳記、WARNING、檢查腳本）只影響 `sandbox.kind: http` + host 管的 NFS 存檔
-（`SANDBOX_HOST_NFS_ROOT`）。Part B（環境不備份、pnpm store、快取交接、`uv sync` 重試）影響
-hosted 與 `kind: local` 兩種 sandbox。
+大部分只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）：時間戳記、
+WARNING、檢查腳本、環境不進存檔、pnpm store。`kind: local` 只受兩項影響：`uv sync` 的重試，
+以及 `exec` 工具說明多一段；它的 app 端 mirror 原本就不存 `node_modules`／`.venv`，HOME 也本來
+就依 item 固定，所以不改 pnpm 的 store。
 
-**設定** — 沒有新 key，沒有開關。既有的 uv 快取上限（host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES`、
-app 的 `sandbox.uv_cache_max_bytes`）現在也套用在新的 pnpm store 上，各自計算：有設上限的部署，
-磁碟用量的上界變成原本的兩倍。
+**設定** — 沒有新 key，沒有開關。
+- `rollout 前`：有設 host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` 的話，先確認 host pod 的磁碟餘量。
+  這個上限現在也套用在新的 pnpm store（`$SANDBOX_HOST_ROOT/.pnpm-store`）上，兩個根目錄**各自**計算，
+  所以兩種快取加起來的上界是原本的兩倍。
+  `kubectl exec -n <ns> <host-pod> -- sh -c 'printenv SANDBOX_HOST_UV_CACHE_MAX_BYTES; df -h "$SANDBOX_HOST_ROOT"'`
+  **漏做的症狀**：磁碟比預期多吃一份快取的量。沒設上限的部署不受影響（本來就不清）。
 
-**資料** — 不用跑 migrate。
-- **`node_modules`、`.venv` 不再進 NFS 存檔**（任何深度、名稱比對，檔案或目錄都算）。既有存檔裡的那份
-  在各 item 下一次對帳（turn 結束、回收）時自動清掉，不需要手動處理；NFS 用量會隨之下降。
-  一個剛好**叫做** `node_modules` 或 `.venv` 的檔案也不再備份。
+**資料** — 不用跑 migrate，也不用手動清。
+- **`node_modules`、`.venv` 不再進 NFS 存檔，也不會從存檔或回收時的打包檔還原**（任何深度、
+  名稱比對，檔案或目錄都算；一個剛好**叫做**這兩個名字的檔案也一樣）。既有存檔裡的那份，會在各
+  item 下一次對帳（turn 結束、回收）時自動清掉；部署前打好的打包檔，解開時也照樣排除。
+  NFS 用量會隨之下降。
 
 **k8s · CI 側**（`rollout 順序`）：
-- **先滾 app，再滾 sandbox-host。** 新 host 會在 NFS 上寫 `<item>.persisted`；舊 app 刪除 item 時
-  不認得這個檔，新 host + 舊 app 並存的期間刪掉的 item 會留下一個幾百 byte 的孤兒檔（無害，
-  可手動刪）。這也是 sandbox 不掉檔案的順序：host 關機不寫回，要讓舊 API pod 的 `close_all`
-  先寫進還活著的 host（見 [deployment.md §11](deployment.md)「rollout 會不會掉 sandbox 的檔案」）。
+- **先滾 app、等它換完，再滾 sandbox-host。**
+  ```bash
+  kubectl rollout restart deploy/<app> -n <ns> && kubectl rollout status deploy/<app> -n <ns>
+  kubectl rollout restart deploy/<sandbox-host> -n <ns>
+  ```
+  **為什麼**：host 關機時不寫回，要讓舊 API pod 的 `close_all` 先寫進還活著的 host（見
+  [deployment.md §11](deployment.md)「rollout 會不會掉 sandbox 的檔案」，那裡也有重啟 host 前的
+  檢查腳本）；而且新 host 會寫 `<item>.persisted`，舊 app 刪除 item 時不認得它。
+  **漏做的症狀**：同時重啟時，host 先走的 sandbox 最後幾秒的改動沒寫回；新 host＋舊 app 並存時
+  刪掉的 item 會留下一個幾百 byte 的 `<item>.persisted` 孤兒檔（無害，可手動刪）。
 
 **確認做完**（`rollout 後`）：
-- **行為改變、沒有開關**：host 每次寫回成功，NFS 根目錄上那個 item 旁邊會多一個
-  `<item>.persisted`（JSON：時間、寫入的 rid、host pod、是否對齊）。打開任一個 item、等一個 turn
-  結束，`ls -l $SANDBOX_HOST_NFS_ROOT/<item>.persisted` 的時間會更新。
+- **行為改變、沒有開關**：host 每次寫回成功，NFS 根目錄上那個 item 旁邊會有 `<item>.persisted`
+  （JSON：時間、寫入的 rid、host pod、是否對齊）。打開任一個 item、等一個 turn 結束：
+  `kubectl exec -n <ns> <host-pod> -- sh -c 'ls -l "$SANDBOX_HOST_NFS_ROOT"/*.persisted | head'`
 - **行為改變、沒有開關**：host 回 204 卻沒寫的三種情況，現在各記一行 WARNING：
   `skipped: sandbox not ready`、`skipped: no item for this sandbox`、`reconcile of item … refused`。
   **會被誤會成的症狀**：升級後 host log 突然多了這幾行。它們以前就在發生，只是沒出聲；
   持續出現的那個 sandbox 就是寫回一直沒成功的那個。
-- 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
-  用法見 deployment.md 同一段。
-- **行為改變、沒有開關**：每個 item 部署後**第一次**開啟時，`node_modules` 不會回來，
-  `pnpm install`（含 WUI 的重新建置）要完整安裝一次，`.venv` 照舊由 `uv sync` 重建。
-  之後同一個 item 的 pnpm 套件從 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>` 重建，不必重新下載。
+- **行為改變、沒有開關**：每個 item 部署後**第一次**開啟時，`node_modules` 不會回來，`pnpm install`
+  （含 WUI 的重新建置）要完整安裝一次；`.venv` 照舊由 `uv sync` 重建。之後同一個 item 的 pnpm 套件
+  從 `$SANDBOX_HOST_ROOT/.pnpm-store/<item>` 重建，不必重新下載。在 sandbox 裡確認：
+  `printenv npm_config_store_dir` 是 `<SANDBOX_HOST_ROOT>/.pnpm-store/<item>`。
   **為什麼**：還原回來的 pnpm `node_modules` 記著上一個 sandbox 的 store 絕對路徑，pnpm 會中止
   （`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`）。**會被誤會成的症狀**：第一次開啟某個 WUI 的
   item 時建置比平常久。
-- **行為改變、沒有開關**：環境變數 `npm_config_store_dir` 由平台設定，優先於專案 `.npmrc` 的
-  `store-dir`。專案裡 AI 寫的 `store-dir=/tmp/…` 從此不生效，不必逐一修改；`/tmp` 底下留下的
-  舊 store 可以手動刪。
-- **行為改變、沒有開關**：快取（uv、pnpm）的擁有者不是目前 sandbox 的 uid 時，exec 前整棵轉給它。
+- **行為改變、沒有開關**：`npm_config_store_dir` 由平台設定，優先於專案 `.npmrc` 的 `store-dir`。
+  專案裡 AI 寫的 `store-dir=/tmp/…` 從此不生效，不必逐一修改；`/tmp` 底下留下的舊 store 可以手動刪。
+- **行為改變、沒有開關**：快取（uv、pnpm）第一層的內容屬於別的 uid 時，exec 前整棵轉給目前的 uid。
   以前只改最上層，換了 uid 後 `uv sync` 會 `Permission denied`、擋住該 item 所有 exec，要手動刪快取；
-  上線後下一次 exec 會自己修好。
-- **行為改變、沒有開關**：`uv sync` 失敗時不讀快取重試一次；成功的話記一行 WARNING
-  `the sync failed and succeeded without the cache`——出現這行代表那個 item 的 uv 快取壞了。
+  上線後下一次 exec 會自己修好。整棵轉一次的時間和快取大小成正比（實測 37 萬個項目約 1.5 秒），
+  只在 uid 真的換了的那次發生。
+- **行為改變、沒有開關**：`uv sync` 失敗時不讀快取重試一次（逾時、找不到 uv 時不重試）。成功的話記一行
+  WARNING `the sync failed and succeeded without the cache`——出現這行代表那個 item 的 uv 快取壞了；
+  兩次都失敗時，錯誤訊息會同時列出兩次的原因。
+- 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
+  用法見 deployment.md 同一段。
 
 ---
 

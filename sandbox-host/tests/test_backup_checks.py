@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -70,6 +71,17 @@ def host() -> Iterator[list[_Host]]:
     yield made
     for h in made:
         h.close()
+
+
+def _a_moment_later() -> None:
+    """Let the clock move past the pack. The check compares a CTIME — which
+    nothing can set back, so the test cannot fake it either — against the
+    pack's mtime, and filesystems keep these to the second (this one does): a
+    change in the same second as the pack is not "after" it. In the field the
+    hand edit comes long after the reap. Dating the pack back instead would
+    make the persist that preceded it look newer than the pack, which never
+    happens — and flags every item."""
+    time.sleep(1.1)
 
 
 def _run(script: str, env: dict[str, str]) -> list[dict[str, object]]:
@@ -246,13 +258,14 @@ async def test_check_packs_names_the_item_whose_pack_is_older_than_its_tree(tmp_
         _file(ws / "a.txt", "x", 1_000)
         await archive.persist(item, ws, delete=True, writer="r")
         assert await archive.pack(item, ws)
-    pack = next(nfs.glob("stale.pack.*.tar"))
-    _file(nfs / "stale" / "edited-by-hand.txt", "y", pack.stat().st_mtime + 100)
+    _a_moment_later()
+    _file(nfs / "stale" / "edited-by-hand.txt", "y", 1_000)
 
     *items, summary = _run("check_packs.py", {"SANDBOX_HOST_NFS_ROOT": str(nfs)})
 
     assert [r["item"] for r in items] == ["stale"]
-    assert items[0]["newer_file_in_tree"] == "stale/edited-by-hand.txt"
+    changed = str(items[0]["changed_in_tree"])
+    assert changed == "stale" or changed.startswith("stale/"), changed
     assert summary == {"items_with_current_pack": 2, "pack_older_than_tree": 1}
 
 
@@ -333,3 +346,48 @@ def test_summarize_names_a_pod_whose_check_failed(tmp_path: Path):
     failed = sections["pods that could not be checked"]
     assert [line.split()[0] for line in failed] == ["pod-a", "pod-b"]
     assert "401" in failed[0] and "SANDBOX_HOST_ROOT" in failed[1]
+
+
+def test_check_live_that_cannot_reach_its_host_still_says_so(tmp_path: Path):
+    """A connection that fails (not an HTTP status) used to escape as a
+    traceback on stderr with NOTHING on stdout — and `> live.jsonl` then held no
+    trace of that pod, so `summarize.py` could not list it as unchecked: a fleet
+    where no host answered read as healthy (review round 1)."""
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path),
+        "CHECK_HOST_URL": "http://127.0.0.1:1",  # nothing listens here
+    }
+    (row,) = _run("check_live.py", env)
+    assert "error" in row and row["pod"], row
+
+    sections = _summarize(tmp_path, [row])
+    assert [line.split()[0] for line in sections["pods that could not be checked"]] == [row["pod"]]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+@pytest.mark.parametrize("change", ["restored_with_old_mtimes", "a_file_deleted"])
+async def test_check_packs_sees_a_change_that_left_no_newer_mtime(tmp_path: Path, change: str):
+    """The two changes the script's own header names, neither of which leaves a
+    file with a NEWER mtime: a restore from backup (`rsync -a`, `cp -p` keep
+    mtimes) and a deletion. ctime is what any write moves and no user can set
+    back, and a deletion moves its directory's (review round 1)."""
+    nfs = tmp_path / "nfs"
+    archive = NfsArchive(nfs)
+    ws = tmp_path / "ws"
+    _file(ws / "a.txt", "x", 1_000)
+    _file(ws / "b.txt", "y", 1_000)
+    await archive.persist("item-1", ws, delete=True, writer="r")
+    assert await archive.pack("item-1", ws)
+    _a_moment_later()
+    tree = nfs / "item-1"
+    if change == "restored_with_old_mtimes":
+        _file(tree / "a.txt", "from the backup", 500)  # older than the pack
+    else:
+        (tree / "b.txt").unlink()
+
+    *items, summary = _run("check_packs.py", {"SANDBOX_HOST_NFS_ROOT": str(nfs)})
+
+    assert [r["item"] for r in items] == ["item-1"], (change, items)
+    assert summary["pack_older_than_tree"] == 1

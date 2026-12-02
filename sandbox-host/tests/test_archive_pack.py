@@ -176,6 +176,18 @@ async def test_a_pack_leaves_out_the_environments(
     assert {"--exclude=node_modules", "--exclude=.venv"} <= set(argv)
 
 
+async def test_a_reopen_from_a_pack_leaves_out_the_environments_too(
+    archive: NfsArchive, runner: _Runner, ws: Path, tmp_path: Path
+) -> None:
+    """The extract excludes as well: a pack made before P8 holds environments
+    and stays current until the next persist (review round 1)."""
+    await _reap(archive, "item-1", ws)
+    runner.calls.clear()
+    assert await archive.restore("item-1", tmp_path / "reopened")
+    (extract,) = [a for a in runner.tars() if "-xf" in a]
+    assert {"--exclude=node_modules", "--exclude=.venv"} <= set(extract)
+
+
 @pytest.mark.parametrize("delete", [False, True])
 async def test_persist_says_whether_it_reconciled(
     archive: NfsArchive, ws: Path, delete: bool

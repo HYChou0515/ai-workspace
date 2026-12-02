@@ -25,6 +25,28 @@ one place.
    Ask questions in natural language in any chat. Answers cite their sources as
    `[n]`, which you can click to open.
 
+## 工作區的檔案與執行環境 / Your workspace's files and environment
+
+- **檔案會保留**:工作區裡的檔案會一直跟著它,環境重新啟動也還在。
+  Your workspace's files stay with it, across restarts of its environment.
+- **執行環境每次重新建立**:Python 套件(`.venv`)和 `node_modules` 會在環境啟動時,
+  依專案的 lock 檔重新安裝;`~` 底下的東西則從空的開始。所以要留下來的套件,請用
+  `uv add` 或 `pnpm add` 加進專案;要留下來的設定,請寫在專案自己的檔案裡
+  (`package.json` 旁的 `.npmrc`、`pyproject.toml`、不加 `--global` 的 `git config`)。
+  用 `uv pip install` 裝的、或直接改 `node_modules` 的內容,換一次環境就不見了。
+  The environment is rebuilt each time it starts: Python packages (`.venv`) and
+  `node_modules` are reinstalled from the project's lock files, and `~` starts
+  empty. Add packages you want to keep with `uv add` or `pnpm add`, and put
+  settings in the project's own files (`.npmrc` beside `package.json`,
+  `pyproject.toml`, `git config` without `--global`). Anything installed with
+  `uv pip install`, or changed by hand inside `node_modules`, is gone after a
+  restart.
+- **重新啟動後第一次可能比較慢**:重新安裝會用快取,但伺服器重新部署過後快取可能是空的,
+  那一次就得重新下載。
+  The first start after a restart may be slower: reinstalling uses a cache, but
+  after the servers are redeployed that cache may be empty, and then everything
+  is downloaded again.
+
 ## 需要協助時 / When you need help
 
 - 點頂部導覽列的 **Help** 隨時回到這個說明頁。

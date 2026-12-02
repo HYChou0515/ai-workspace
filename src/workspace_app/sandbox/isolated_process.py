@@ -408,11 +408,19 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         top dir — the host twin's P6 (docs/plan-host-persist-stamp.md). Here the
         uid is a function of the item, so that happens only when `uid_base` /
         `uid_range` change; then everything inside is still the old uid's and
-        `uv sync` dies on `Permission denied`. Only when the owner is wrong."""
+        `uv sync` dies on `Permission denied`. Only when the CONTENTS are another
+        uid's, read off the first level — the host twin learned the top is no
+        signal (review round 1); the same rule here keeps the two in step."""
         uid = self._uid_for(handle.id)
-        if cache.lstat().st_uid != uid:
+        if self._contents_owned_by_another(cache, uid):
             self._hand_over(cache, uid)
         self._own_privately(cache, uid)
+
+    @staticmethod
+    def _contents_owned_by_another(cache: Path, uid: int) -> bool:
+        """Does anything at the cache's first level belong to someone else?"""
+        with os.scandir(cache) as entries:
+            return any(e.stat(follow_symlinks=False).st_uid != uid for e in entries)
 
     def _hand_over(self, root: Path, uid: int) -> None:
         """Every entry under ``root`` to ``uid``. `os.walk` does not descend a

@@ -130,18 +130,19 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 ### 1. 環境目錄不進存檔（host）
 
 - 排除清單：任何深度的 `node_modules/` 和 `.venv/`。**只有這兩個**——`.git/` 等照舊備份（app 端舊 mirror 的 `DEFAULT_IGNORES` 排除更多，那是另一個用途，不沿用）。
-- 三個地方用**同一個常數**：`persist` 的 rsync、`restore` 的 rsync、`pack` 的 tar。少一個就破功：打包檔帶著 `node_modules`，重開就把它解回來。
+- 四個地方用**同一個常數**：`persist` 的 rsync、`restore` 的 rsync、打包檔的建立（tar `-cf`）和解開（tar `-xf`）。少一個就破功：打包檔帶著 `node_modules`，重開就把它解回來。解開那一處是 review 第 1 輪補的：部署前由舊 host 打的打包檔裡有環境，而且在下一次 persist 之前一直是「目前世代」，回收過的 item 第一次重開讀的正是它。
 - 對齊（`--delete`）時用 `--delete-excluded`：既有存檔裡的 `node_modules` 在下一次對齊時被清掉，不必另外寫搬遷。
 - `restore` 也排除：部署當下還沒對齊過的舊存檔，不會把舊的 `node_modules` 還原回來。
 - `check_live.py` 的 dry-run 要帶同一份排除，否則每個有 `node_modules` 的 sandbox 永遠顯示「沒備份」。腳本不能 import host，所以清單在腳本裡重複一份，用 **parity test** 釘住（host 的常數是 oracle）。
 - 不變的：硬碟額度照樣計入 `node_modules`（它真的佔磁碟，CLAUDE.md #538）；檔案樹照樣列出它。
 
-### 2. pnpm store 依 item 固定（host，兩份 sandbox 程式同步）
+### 2. pnpm store 依 item 固定（只有 host）
 
 - 每次 exec 設 `npm_config_store_dir=<SANDBOX_HOST_ROOT>/.pnpm-store/<item key>`，和 uv 快取同一個形狀（`_cache_key`：就是 item id）。環境變數優先於 `.npmrc`，所以專案裡寫錯的 `store-dir` 會被蓋過。
 - ~~同時設 `npm_config_confirm_modules_purge=false` 當保險~~ **不做**（user 2026-12-02，V1）：pnpm 10.15.0 不從環境變數、也不從專案 `.npmrc` 讀這個設定，只認命令列參數；平台包一層 `pnpm` 加參數是為了罕見情況多一個要維護的機制。觸發條件已被消除：P8 讓舊 `node_modules` 不再被還原，P7 讓 store 路徑固定（環境變數優先於 `.npmrc`，AI 寫的 `store-dir` 也改不動）。剩下的觸發只有「image 升級 pnpm 主版本時，sandbox 裡剛好有活著的 `node_modules`」。
 - jail 路徑（`kind: local` + `isolate`）：store 放 `/.home` 底下、跟 sandbox 一起消失，和 uv 快取在 jail 裡同一個取捨。
-- `sandbox-host/` 和 `src/workspace_app/sandbox/` 兩份 `local_process.py`／`isolated_process.py` 都要改（CLAUDE.md：兩份同步）。
+- **只改 `sandbox-host/`**（review 第 1 輪推翻了原本「兩份都改」）：app 端（`kind: local`）的 sandbox 目錄就是 item 的（#345），HOME＝`{root}/{item}/.home`，pnpm 的預設 store 本來就依 item 固定。在那裡改成新路徑，反而讓部署當下還活著的每個 workspace 的 `node_modules` 一次性對不上新路徑，pnpm 卡在「要刪掉重裝嗎？」。app 端有一個測試釘住「不設」。快取交接（P6、第 1 輪修正後看第一層內容）兩份都有。
+- pnpm 的預設 store 不一定在 HOME：有 `PNPM_HOME`／`XDG_DATA_HOME` 時跟著它們走，而那裡若和專案不在同一個檔案系統，就改用專案檔案系統的根目錄（實測：開發機上的 pnpm 安裝程式設了 `PNPM_HOME`，沒有平台設定時兩個 sandbox 都記成 `/tmp/.pnpm-store`）。線上 host 的錯誤，代表那裡是「預設落在 per-sandbox 的 HOME」的情況——列在下方待驗證。
 - 快取清理：`sweep_uv_cache` 那套（依大小上限、最久沒用的先清、正在用的不清）涵蓋 pnpm store，否則它無限長大。
 
 ### 3. 快取交接（host）
@@ -205,8 +206,8 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 | P4 | `sandbox-host/scripts/` 三支腳本＋pytest（subprocess 執行腳本本身、假的 host 目錄與 `/sandboxes` 服務） | 紅：四種狀態分得出；沒帶 `x-sandbox-host-token` 時假 host 拒絕；`http_proxy` 指向死位址仍能連到自己；stamp 由 host 真正的 `NfsArchive` 寫出再讀回（parity）；summarize 列出查詢失敗的 pod |
 | P5 | `docs/deployment.md` rollout 前確認備份的步驟；`docs/migrations.md` 一筆（行為改變、無 knob） | `mkdocs --strict`、`tests/docs/` |
 | P6 | host：快取交接——擁有者不對時整棵轉移 | 紅：兩個不同 uid 依序用同一個 item 的快取，第二個寫得進深層檔案；**突變**：改回只 chown 最上層，恰好紅這一條；擁有者沒變時不走整棵（對照組） |
-| P7 | host＋app 兩份 sandbox：pnpm store 依 item 固定（`<root>/.pnpm-store/<item>`）；交接、交還、清理、`cache_keys_present` 涵蓋它。**不含** `confirm_modules_purge`（見設計 §2，V1） | 紅：真的 pnpm 經真的 exec 路徑（integration），同一個 item 的兩個 sandbox 記下同一個 store、就是平台給的那個（沒設時記成兩個）；兩份程式的 exec 環境都帶它、同一個 item 字串相同；換 uid 整棵轉移；最後一個 sandbox 結束時交還（host）；清理清得掉沒在用的、不清正在用的；準備失敗時不設、不出例外、有 log |
-| P8 | host：`node_modules/`、`.venv/` 不進存檔——persist／restore／pack 同一個常數；對齊時清掉存檔裡既有的；`check_live.py` 帶同一份排除 | 紅：persist 後存檔沒有它們（任何深度）；既有存檔對齊後被清掉；舊存檔還原不帶回；pack 不含；三處各自突變（拿掉排除）各恰好紅一條；腳本的清單與 host 常數的 parity |
+| P7 | host：pnpm store 依 item 固定（`<root>/.pnpm-store/<item>`）；交接、交還、清理、`cache_keys_present` 涵蓋它。app 端不改（設計 §2）。**不含** `confirm_modules_purge`（見設計 §2，V1） | 紅：真的 pnpm 經真的 exec 路徑（integration），同一個 item 的兩個 sandbox 記下同一個 store、就是平台給的那個；**對照組**：沒有平台的 store、host 環境也沒有 `PNPM_HOME`／`XDG_DATA_HOME` 時記成兩個；exec 環境帶它、同一個 item 字串相同；換 uid 整棵轉移；最後一個 sandbox 結束時交還；清理清得掉沒在用的、不清正在用的；準備失敗時不設、不出例外、有 log；app 端不設、HOME 依 item 相同 |
+| P8 | host：`node_modules`、`.venv` 不進存檔——persist／restore／打包檔的建立與解開同一個常數；對齊時清掉存檔裡既有的；`check_live.py` 帶同一份排除 | 紅：persist 後存檔沒有它們（任何深度）；既有存檔對齊後被清掉；舊存檔還原不帶回；pack 不含；**舊 host 打的 pack 解開也不帶回**；四處各自突變（拿掉排除）各恰好紅對應的測試；腳本的清單與 host 常數的 parity |
 | P9 | app：`uv sync` 失敗時不讀快取重試一次 | 紅：第一次失敗、重試成功 → 不丟例外、有一行 WARNING；兩次都失敗 → `ProjectEnvError`；第一次就成功 → 只跑一次（對照組） |
 | P10 | app：`exec` 工具說明加上規則（`tools.py` 的 `EXEC_SETTINGS_LAST`，live check 直接 import 它）；live check `scripts/check_settings_survive_p10.py` | 對照組（沒有這句說明）不通過、有說明通過，才算量到東西。**結果**（本機 qwen3-14b，兩輪、每組 8 次，要模型「讓 pnpm 改用 mirror，下次啟動還要有效」）：對照組 2/8 留在專案（5 次用 `pnpm config set` 寫進 `~`、1 次沒設定），有說明 8/8 寫進專案 `.npmrc`。單元測試守「說明真的送出去」，突變拿掉套用那一行恰好紅這一條 |
 | P11 | 文件：`docs/deployment.md`、使用者說明、`docs/migrations.md`；在 `plan-archive-pack.md` 標題下標註被本計劃推翻的決定（「還原整份存檔、不做排除」） | `mkdocs --strict`、`tests/docs/`（標註格式有守衛） |
@@ -229,7 +230,8 @@ Part B 的每個 phase 動手前，先做完上面對應的 V 項。
 
 # 執行狀態（2026-12-02）
 
-PR #1043（branch `feat/host-persist-stamp`）。P1–P11 全部完成，每個 phase 一個 commit：
+PR #1043（branch `feat/host-persist-stamp`）。P1–P11 全部完成。P1–P3 是同一個 commit（在
+這份計劃成形前寫的），之後每個 phase 一個：
 P1–P3 `7048a24f`、P4 `a1f839e2`、P5 `c5496216`、P6 `5170f573`、P7 `cc610c8b`、P8 `14b4ab71`、
 P9 `035a3d05`、P11 `69084e42`、P10 與這份狀態同一個 commit。V1–V6 的結果見上方「實測結果」；
 V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設計 §2）。
@@ -244,5 +246,14 @@ V1 一半不成立，user 決定 P7 不加 `confirm_modules_purge` 保險（設�
 | host 的 label 是 `app=sandbox-host` | 檢查腳本的指令範例 | `kubectl get pods --show-labels` |
 | 有沒有設 uv 快取上限 | 有設的話，pnpm store 套用同一個上限、磁碟上界變兩倍 | host 的 `SANDBOX_HOST_UV_CACHE_MAX_BYTES` |
 | 線上 sandbox 的 pnpm 版本 | V2：本機 10.15.0 沒 TTY 時是卡住不是中止，線上報中止 → 版本不同 | sandbox 裡 `pnpm --version` |
+| 線上 host 的環境沒有 `PNPM_HOME`／`XDG_DATA_HOME` | 有的話，pnpm 的預設 store 本來就不在 per-sandbox 的 HOME，線上錯誤的成因要另找；P7 的修法照樣成立 | host pod 裡 `printenv PNPM_HOME XDG_DATA_HOME` |
+
+**review 第 1 輪（`0aa19161`，四個角度）的發現與修正**：部署前打的舊打包檔解開時會帶回
+`node_modules`（解開時也排除）；app 端改 pnpm store 是退化（撤回、改成釘住「不設」）；
+快取交接以最上層判斷，被 `_release_cache` 弄成每次重開都整棵走（改看第一層內容）；`uv sync`
+逾時／找不到 uv 也重試、兩次都失敗只報第二次（不重試這兩種、兩次原因都報）；`check_live.py`
+連不到 host 時什麼都不印（印 error 列）；`check_packs.py` 用 mtime 抓不到備份還原與刪除（改用
+ctime、含目錄）；測試補對照組與 log 檢查；使用者說明（`help_content/getting-started.md`）補上
+「放棄的兩件事」；migrations 條目補指令與時機。
 
 **不在這份計劃、但這次查到的**：範例 manifest 的 host `preStop` 用 `curl … /drain`，但 host image（`python3.12-bookworm-slim`，apt 沒裝 curl）沒有 curl，user 線上也看到「curl not found」——preStop 的 drain 一直沒跑（SIGTERM 那條路仍會 drain）。零星退回 7 天前的**根因仍未證實**，Part A 只讓下次發生時看得到。

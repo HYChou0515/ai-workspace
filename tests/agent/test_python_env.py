@@ -165,13 +165,15 @@ async def test_a_sync_that_works_is_run_once(caplog) -> None:
     assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
-async def test_a_failure_without_the_cache_is_the_one_reported() -> None:
-    """Both attempts failed: the reason an operator needs is the one left once
-    the cache is out of the picture."""
+async def test_when_both_attempts_fail_both_reasons_are_reported() -> None:
+    """Either can be the one that matters: where the package index cannot be
+    reached, the retry (which must re-download) fails on a fetch, and that
+    alone would hide the first run's real reason — a build error, say
+    (review round 1)."""
     sb = _Recording(
         present={"pyproject.toml"},
         results={
-            tuple(_SYNC): ExecResult(exit_code=2, stderr=b"error: cache entry is corrupt"),
+            tuple(_SYNC): ExecResult(exit_code=2, stderr=b"error: sdist build failed"),
             _RETRY: ExecResult(exit_code=2, stderr=b"error: index unreachable"),
         },
     )
@@ -179,7 +181,27 @@ async def test_a_failure_without_the_cache_is_the_one_reported() -> None:
     with pytest.raises(ProjectEnvError) as caught:
         await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
 
+    assert "sdist build failed" in str(caught.value)
     assert "index unreachable" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("code", "why"),
+    [(124, "the sync ran out of its own budget"), (127, "there is no uv to run")],
+)
+async def test_a_failure_no_cache_can_cause_is_not_retried(code: int, why: str) -> None:
+    """A retry without the cache cannot fix these, and one of them costs: a sync
+    that timed out at `_SYNC_BUDGET` retried would hold the turn — and the
+    item's env lock — for twice that (review round 1)."""
+    sb = _Recording(
+        present={"pyproject.toml"},
+        results={tuple(_SYNC): ExecResult(exit_code=code, stderr=why.encode())},
+    )
+
+    with pytest.raises(ProjectEnvError):
+        await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
+
+    assert [c for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [_SYNC], why
 
 
 async def test_preparing_the_environment_is_visible_while_it_happens() -> None:

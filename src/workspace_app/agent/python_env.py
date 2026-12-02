@@ -11,7 +11,14 @@ from __future__ import annotations
 
 import logging
 
-from ..sandbox.protocol import ExecResult, OutputSink, Sandbox, SandboxHandle
+from ..sandbox.protocol import EXIT_TIMED_OUT, ExecResult, OutputSink, Sandbox, SandboxHandle
+
+#: The shell's "command not found": no uv to run, with or without a cache.
+_EXIT_NOT_FOUND = 127
+#: Failures a retry without the cache cannot fix — and the first costs: a sync
+#: that ran out of `_SYNC_BUDGET` retried would hold the turn, and the item's
+#: env lock, for twice that (review round 1).
+_NOT_RETRIED = frozenset({EXIT_TIMED_OUT, _EXIT_NOT_FOUND})
 
 logger = logging.getLogger(__name__)
 
@@ -143,14 +150,13 @@ async def ensure_project_env(
     # what they like and `uv add` is the route we recommend — not that we quietly
     # undo them. uv's own flag, so nothing here has to model the difference.
     result = await sandbox.exec(handle, _SYNC, on_output=on_output, exec_timeout=_SYNC_BUDGET)
-    if result.exit_code != 0:
+    if result.exit_code != 0 and result.exit_code not in _NOT_RETRIED:
         # Once more, NOT reading the cache (docs/plan-host-persist-stamp.md P9).
         # The cache outlives the sandbox, so a broken one — an owner this uid
         # cannot use, a half-written entry — otherwise failed every exec of the
         # item until someone deleted it by hand. It is only there to be fast; a
-        # broken one costs one slow sync. A failure the cache did not cause
-        # fails again here and is raised below with the retry's own words.
-        first = ProjectEnvError(result)
+        # broken one costs one slow sync.
+        first = result
         result = await sandbox.exec(
             handle, [*_SYNC, "--no-cache"], on_output=on_output, exec_timeout=_SYNC_BUDGET
         )
@@ -158,7 +164,25 @@ async def ensure_project_env(
             logger.warning(
                 "python_env: the sync failed and succeeded without the cache - "
                 "the item's uv cache is likely broken: %s",
-                first,
+                ProjectEnvError(first),
+            )
+        else:
+            # Both reasons, the first first: where the index cannot be reached,
+            # the retry — which must re-download — fails on a fetch, and alone
+            # that would hide the first run's real reason (review round 1).
+            result = ExecResult(
+                exit_code=result.exit_code,
+                stderr=b"\n".join(
+                    part
+                    for part in (
+                        first.stderr,
+                        first.stdout,
+                        b"--- and again without the cache ---",
+                        result.stderr,
+                        result.stdout,
+                    )
+                    if part
+                ),
             )
     if result.exit_code != 0:
         # uv creates the environment BEFORE it fails — a missing lock still

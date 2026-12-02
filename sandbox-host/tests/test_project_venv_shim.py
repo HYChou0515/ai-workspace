@@ -489,10 +489,16 @@ def test_the_sweep_bounds_the_pnpm_stores_too(tmp_path):
     assert (tmp_path / "sb" / ".pnpm-store" / "busy").is_dir()
 
 
-async def test_a_pnpm_store_it_cannot_prepare_does_not_take_the_turn_down(tmp_path: Path) -> None:
+async def test_a_pnpm_store_it_cannot_prepare_does_not_take_the_turn_down(
+    tmp_path: Path, caplog
+) -> None:
     """The pnpm store (P7) is best-effort like the uv cache: one that cannot be
     made costs pnpm's own per-sandbox default, never the exec — and it is not
-    named, since pnpm would then record a store that does not exist."""
+    named, since pnpm would then record a store that does not exist. And it is
+    SAID: pnpm then falls back to a per-sandbox path, which is exactly how the
+    item breaks again on its next sandbox."""
+    import logging
+
     sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
     h = await sb.create(SandboxSpec(), item_id="item-a")
     store_root = tmp_path / "sb" / ".pnpm-store"
@@ -503,5 +509,9 @@ async def test_a_pnpm_store_it_cannot_prepare_does_not_take_the_turn_down(tmp_pa
 
     assert res.exit_code == 0, res.stderr.decode()
     assert b"still ran" in res.stdout
-    _argv, _cwd, env = sb._exec_argv(h, ["true"])
+    with caplog.at_level(logging.WARNING):
+        _argv, _cwd, env = sb._exec_argv(h, ["true"])
     assert "npm_config_store_dir" not in env, env.get("npm_config_store_dir")
+    assert [r for r in caplog.records if "pnpm store" in r.getMessage()], [
+        r.getMessage() for r in caplog.records
+    ]

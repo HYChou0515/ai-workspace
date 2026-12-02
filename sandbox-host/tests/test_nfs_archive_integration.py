@@ -188,3 +188,27 @@ async def test_a_reopen_from_the_pack_brings_no_environment_back(tmp_path: Path)
     assert await archive.restore("item-1", out)
 
     assert _files(out) == _USERS
+
+
+@skip_no_rsync
+async def test_a_reopen_from_a_pack_made_before_p8_brings_no_environment_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An item reaped BEFORE the deploy holds a pack an old host tarred with its
+    environments in it, and that pack stays current until the next persist —
+    which a reaped item has not had. So the first reopen after the deploy reads
+    exactly that pack (review round 1)."""
+    import sandbox_host.nfs_archive as nfs_archive
+
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    archive = NfsArchive(tmp_path / "nfs")
+    monkeypatch.setattr(nfs_archive, "_EXCLUDE", [])  # the host before P8
+    await archive.persist("item-1", ws, delete=True)
+    assert await archive.pack("item-1", ws)
+    monkeypatch.undo()
+
+    out = tmp_path / "new-sandbox"
+    assert await archive.restore("item-1", out)
+
+    assert _files(out) == _USERS
