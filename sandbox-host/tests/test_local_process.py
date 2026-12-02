@@ -1338,3 +1338,26 @@ def test_a_cache_that_cannot_shrink_says_so(tmp_path, caplog):
     assert any("needs more disk" in r.message for r in caplog.records), [
         r.message for r in caplog.records
     ]
+
+
+@pytest.mark.skipif(shutil.which("pnpm") is None, reason="pnpm not installed")
+async def test_pnpm_in_two_sandboxes_of_one_item_records_one_store(tmp_path):
+    """Through the real exec path, real pnpm (P7): what pnpm writes into
+    `node_modules/.modules.yaml` is the store the NEXT install compares against.
+    Two sandboxes of one item have different HOMEs; they must still record the
+    same store — the one the platform names, not pnpm's HOME default."""
+    sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    recorded = []
+    for _ in range(2):
+        h = await sb.create(SandboxSpec(), item_id="item-a")
+        project = b'{"name":"p","version":"1.0.0","dependencies":{"dep":"file:../dep"}}'
+        await sb.upload(h, b'{"name":"dep","version":"1.0.0"}', "dep/package.json")
+        await sb.upload(h, project, "p/package.json")
+        r = await sb.exec(h, ["sh", "-c", "cd p && pnpm install"])
+        assert r.exit_code == 0, r.stderr.decode() + r.stdout.decode()
+        modules_yaml = Path(sb._require(h)) / "root" / "p" / "node_modules" / ".modules.yaml"
+        lines = modules_yaml.read_text().splitlines()
+        recorded.append(next(line for line in lines if line.startswith("storeDir:")))
+
+    assert recorded[0] == recorded[1], recorded
+    assert str(tmp_path / "sb" / ".pnpm-store" / "item-a") in recorded[0], recorded

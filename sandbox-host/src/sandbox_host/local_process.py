@@ -493,6 +493,13 @@ _HOME = ".home"
 #: on DOWNLOAD and then trusts its own unpacked archive. An item id is never
 #: recycled. What bounds the collection is the sweeper, not the key.
 _UV_CACHE = ".uv-cache"
+#: pnpm's content store, keyed and owned exactly like `_UV_CACHE` — beside it,
+#: never inside: `uv cache prune` deletes a directory it does not know
+#: (measured). docs/plan-host-persist-stamp.md P7.
+_PNPM_STORE = ".pnpm-store"
+#: Every per-item cache root: what is owned per exec, released on the item's
+#: last kill, listed and swept.
+_ITEM_CACHES = (_UV_CACHE, _PNPM_STORE)
 #: The third-party tools' own `$HOME` (docs/plan-tool-identity-secrets.md): a
 #: sibling of `.home`, owned by the item's TOOL identity. Not `.home`, because
 #: the agent writes that one, and a tool launcher imports from `$HOME/.local` —
@@ -1009,13 +1016,14 @@ class LocalProcessSandbox:
         candidate: `cache_keys_in_use` can only answer for this process, and on
         a #345 shared root that is one pod's view of a directory every replica
         writes to."""
-        cache_root = self._root / _UV_CACHE
-        if not cache_root.is_dir():
-            return set()
-        try:
-            return {p.name for p in cache_root.iterdir() if p.is_dir()}
-        except OSError:
-            return set()
+        keys: set[str] = set()
+        for name in _ITEM_CACHES:  # an item with only a pnpm store (P7) counts
+            cache_root = self._root / name
+            if not cache_root.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                keys |= {p.name for p in cache_root.iterdir() if p.is_dir()}
+        return keys
 
     def sweep_uv_cache(self, *, in_use: set[str], max_bytes: int | None = None) -> list[str]:
         """Bring the uv cache under `max_bytes`, evicting least-recently-used
@@ -1039,8 +1047,21 @@ class LocalProcessSandbox:
           on uv 0.7.5 and 0.12.9, a cache HIT does move it (an `--offline`
           install is enough). See the note at the `os.utime` call. It is there
           for the case that does hold: an exec that never touches uv must not
-          let a busy item look idle to this sweep."""
-        cache_root = self._root / _UV_CACHE
+          let a busy item look idle to this sweep.
+
+        Every per-item cache root is swept this way — the uv cache and the pnpm
+        store (P7) — each against `max_bytes` on its own: one ceiling setting,
+        applied per root, so a deployment that sized it for uv alone gets the
+        same bound for pnpm instead of a new knob."""
+        removed: list[str] = []
+        for name in _ITEM_CACHES:
+            removed += self._sweep_root(self._root / name, in_use=in_use, max_bytes=max_bytes)
+        return removed
+
+    def _sweep_root(
+        self, cache_root: Path, *, in_use: set[str], max_bytes: int | None
+    ) -> list[str]:
+        """`sweep_uv_cache` for one cache root."""
         if not cache_root.is_dir() or max_bytes is None:
             return []
 
@@ -1073,8 +1094,9 @@ class LocalProcessSandbox:
             removed.append(path.name)
         if total > max_bytes:
             logger.warning(
-                "uv cache is %d bytes over its ceiling and every cache left is in use — "
+                "%s is %d bytes over its ceiling and every cache left is in use — "
                 "this host needs more disk, not a smaller cache",
+                cache_root.name,
                 total - max_bytes,
             )
         return removed
@@ -1277,6 +1299,26 @@ class LocalProcessSandbox:
                 )
                 cache = root / _HOME / ".cache" / "uv"
             env["UV_CACHE_DIR"] = str(cache)
+            # pnpm's store, the item's for the same reason and in the same shape
+            # (docs/plan-host-persist-stamp.md P7) — with one more reason: pnpm
+            # writes the store's ABSOLUTE path into `node_modules/.modules.yaml`
+            # and refuses to go on when the next install names another one. Its
+            # default is under HOME, which is a new path in every sandbox here.
+            # An env var beats a project `.npmrc` (measured, V1b). Unprepared,
+            # nothing is set and pnpm keeps its default: slower, never broken.
+            store = self._root / _PNPM_STORE / self._cache_key(handle)
+            try:
+                store.mkdir(parents=True, exist_ok=True)
+                os.utime(store, None)
+                self._own_cache(handle, store)
+                env["npm_config_store_dir"] = str(store)
+            except OSError:
+                logger.warning(
+                    "local_process: cannot prepare the pnpm store at %s; pnpm keeps "
+                    "its per-sandbox default",
+                    store,
+                    exc_info=True,
+                )
             # The user-env file the tool launchers export from (same file, same
             # (Re)build + prepend the `python` shim so `python`/`python3*` route
             # to the python-stack carrier (or /usr/bin/python3), never the host's

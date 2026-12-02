@@ -29,7 +29,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .local_process import _HOME, _TOOL_HOME, _TOOL_PATH, _UV_CACHE, LocalProcessSandbox
+from .local_process import _HOME, _ITEM_CACHES, _TOOL_HOME, _TOOL_PATH, LocalProcessSandbox
 from .protocol import EnforcedLimits, ExecResult, OutputSink, SandboxHandle, SandboxSpec
 
 # cgroup v2 cpu.max uses a fixed 100ms accounting period.
@@ -487,10 +487,11 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         )
         if still_live:
             return
-        cache = self._root / _UV_CACHE / key
-        if cache.is_dir():
-            with contextlib.suppress(OSError):
-                self._own_privately(cache, os.getuid())
+        for name in _ITEM_CACHES:  # the uv cache and the pnpm store (P7)
+            cache = self._root / name / key
+            if cache.is_dir():
+                with contextlib.suppress(OSError):
+                    self._own_privately(cache, os.getuid())
 
     def _ensure_home(self, handle: SandboxHandle, root: Path) -> Path:
         """The base makes the dir; here it also has to be OWNED correctly.

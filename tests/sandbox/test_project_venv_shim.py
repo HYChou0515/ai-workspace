@@ -447,3 +447,37 @@ def test_a_jailed_sandbox_says_its_uv_cache_is_not_sweepable(tmp_path: Path) -> 
     assert not jailed.keeps_item_uv_caches, (
         "jailed keeps it inside the sandbox, where no cross-sandbox sweep can reach it"
     )
+
+
+async def test_every_sandbox_of_an_item_names_the_same_pnpm_store(tmp_path: Path) -> None:
+    """The host twin's P7 (docs/plan-host-persist-stamp.md), kept in step: pnpm
+    records its store's ABSOLUTE path in `node_modules/.modules.yaml` and refuses
+    to go on when the next install names another, and its default is under HOME
+    — a new path in every unjailed sandbox. So the store is the item's, keyed
+    like the uv cache, and spelled the same by every sandbox of the item."""
+    sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    first = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    again = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    other = await sb.create(SandboxSpec(), sandbox_id="item-b")
+
+    a1, a2, b = (
+        sb._exec_argv(h, ["true"])[2]["npm_config_store_dir"] for h in (first, again, other)
+    )
+
+    assert a1 == a2 == str(tmp_path / "sb" / ".pnpm-store" / "item-a")
+    assert b != a1, "and never another item's"
+    assert Path(a1).is_dir()
+
+
+def test_the_sweep_bounds_the_pnpm_stores_too(tmp_path: Path) -> None:
+    sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    for item in ("idle", "busy"):
+        store = tmp_path / "sb" / ".pnpm-store" / item
+        store.mkdir(parents=True)
+        (store / "blob").write_bytes(b"x" * 8192)
+
+    assert {"idle", "busy"} <= sb.cache_keys_present()
+    removed = sb.sweep_uv_cache(in_use={"busy"}, max_bytes=1)
+
+    assert removed == ["idle"]
+    assert (tmp_path / "sb" / ".pnpm-store" / "busy").is_dir()

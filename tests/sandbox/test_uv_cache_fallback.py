@@ -76,3 +76,21 @@ async def test_the_warning_names_the_cache_that_failed(tmp_path: Path, caplog) -
     assert repr("") in said[0], (
         f"and it must name the id it refused, not the fallback it is about to use: {said[0]}"
     )
+
+
+async def test_a_pnpm_store_it_cannot_prepare_is_not_named(tmp_path: Path, caplog) -> None:
+    """The pnpm store (P7) degrades the way the uv cache does: an id
+    `_cache_key` refuses must not escape `exec`, must not name a store that was
+    never made, and must reach the log. pnpm then keeps its own default."""
+    sb = LocalProcessSandbox(root_dir=tmp_path / "sb", isolate=False)
+    await sb.create(SandboxSpec(), sandbox_id="item-a")
+    unusable = SandboxHandle(id="")  # see the uv test above for why the EMPTY id
+
+    with caplog.at_level(logging.WARNING, logger="workspace_app.sandbox.local_process"):
+        _argv, _cwd, env = sb._exec_argv(unusable, ["true"])  # must not raise
+
+    assert "npm_config_store_dir" not in env, env.get("npm_config_store_dir")
+    assert not (tmp_path / "sb" / ".pnpm-store").exists()
+    assert [r for r in caplog.records if "pnpm store" in r.getMessage()], [
+        r.getMessage() for r in caplog.records
+    ]

@@ -796,3 +796,35 @@ async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_pa
     # to the file outside it — the one the chown would actually change.
     landed = [Path(os.path.realpath(p.parent)) / p.name for p in touched]
     assert not [p for p in landed if outside in p.parents], touched
+
+
+async def test_the_pnpm_store_is_handed_over_like_the_uv_cache(tmp_path) -> None:
+    """The item's pnpm store (P7) outlives the sandbox the same way its uv cache
+    does, so a new uid meets the old one's files there too."""
+    uid = os.getuid() + 1
+    sandbox, chowns = _handover_sandbox(tmp_path, uid)
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    store = Path(sandbox._exec_argv(handle, ["true"])[2]["npm_config_store_dir"])
+    deep = store / "v10" / "files" / "00" / "blob"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("x")
+    chowns.clear()
+
+    sandbox._exec_argv(handle, ["true"])
+
+    assert (deep, uid) in chowns, chowns
+
+
+async def test_the_items_last_sandbox_hands_its_pnpm_store_back_too(tmp_path) -> None:
+    """The release exists because this host recycles uids: left owned by the
+    dying sandbox's uid, the item's store would be readable and writable by the
+    next item to get that uid. The store (P7) is the same kind of thing."""
+    sandbox, released = _cache_sandbox(tmp_path)
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    store = Path(sandbox._exec_argv(handle, ["true"])[2]["npm_config_store_dir"])
+    released.clear()
+
+    await sandbox.kill(handle)
+
+    assert store.is_dir()
+    assert (store, os.getuid()) in released, released

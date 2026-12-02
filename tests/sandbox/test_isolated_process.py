@@ -619,3 +619,18 @@ async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_pa
     assert cache / "planted" in touched, "the link itself is the cache's"
     landed = [Path(os.path.realpath(p.parent)) / p.name for p in touched]
     assert not [p for p in landed if outside in p.parents], touched
+
+
+async def test_the_pnpm_store_is_handed_over_like_the_uv_cache(tmp_path) -> None:
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    store = Path(sb._exec_argv(h, ["true"])[2]["npm_config_store_dir"])
+    deep = store / "v10" / "files" / "00" / "blob"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("x")
+    chowns.clear()
+
+    sb._exec_argv(h, ["true"])
+
+    assert (deep, uid) in chowns, chowns
