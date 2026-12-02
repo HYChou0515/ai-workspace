@@ -33,12 +33,15 @@ the tree": slow, never wrong. Every name it writes sits BESIDE the item dir, whe
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
+import socket
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -104,6 +107,7 @@ class NfsArchive:
         workspace_dir: Path,
         *,
         delete: bool,
+        writer: str | None = None,
     ) -> bool:
         """rsync the sandbox's local working dir → the item's NFS archive. With
         ``delete`` the archive is reconciled to match exactly (turn-end / reap /
@@ -113,10 +117,15 @@ class NfsArchive:
         Every call first moves the item to a new generation, so any pack made
         before it stops being chosen. Returns whether a reconcile RAN — the one
         state after which the tree is a copy of the dir, and so the only one a
-        pack may follow."""
+        pack may follow.
+
+        A persist that completes leaves ``<item>.persisted`` beside the tree:
+        when, which sandbox (``writer``), which host pod, and whether it
+        reconciled. Success is otherwise silent, so this file is the only record
+        of how current the archive is and who last wrote it."""
         dst = self._item_dir(item_id)
         await asyncio.to_thread(dst.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(self._new_generation, item_id)
+        gen = await asyncio.to_thread(self._new_generation, item_id)
         # #492 safety valve: a ``--delete`` from an EMPTY source over a NON-empty
         # archive wipes durable data — the exact disaster this feature exists to
         # prevent. An empty source is indistinguishable here from a silently-failed
@@ -129,13 +138,37 @@ class NfsArchive:
         # defence-in-depth for the residual "rsync restore exited 0 but copied
         # nothing" edge.
         reconcile = delete and not await self._would_wipe(Path(workspace_dir), dst)
+        if delete and not reconcile:
+            logger.warning(
+                "archive: reconcile of item %s from %s refused: the working dir is "
+                "empty and the archive is not; copying additively, deletions not applied",
+                item_id,
+                writer,
+            )
         argv = [self._rsync, _RSYNC_FLAGS]
         if reconcile:
             argv.append("--delete")
         # Trailing slashes: copy the CONTENTS of workspace_dir into the item dir.
         argv += [f"{workspace_dir}/", f"{dst}/"]
         await self._invoke(argv)
+        stamp: dict[str, object] = {
+            "ts": datetime.now(UTC).isoformat(),
+            "rid": writer,
+            "pod": socket.gethostname(),
+            "delete": delete,
+            "reconciled": reconcile,
+            "gen": gen,
+        }
+        await asyncio.to_thread(self._write_stamp, item_id, stamp)
         return reconcile
+
+    def _write_stamp(self, item_id: str, stamp: dict[str, object]) -> None:
+        """Replace ``<item>.persisted`` atomically (tmp + rename). The tmp is
+        named per write: two persists of one item are not ordered, and a shared
+        tmp name made the second rename find nothing (the `.gen` lesson, P7)."""
+        tmp = self._root / f"{item_id}.persisted.{uuid.uuid4().hex}.tmp"
+        tmp.write_text(json.dumps(stamp))
+        os.replace(tmp, self._root / f"{item_id}.persisted")
 
     async def pack(self, item_id: str, workspace_dir: Path) -> bool:
         """tar the local dir into ``<item>.pack.<gen>-<bytes>.tar``, named after
