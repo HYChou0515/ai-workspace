@@ -40,10 +40,28 @@ def _file(path: Path, text: str, mtime: float) -> None:
 class _Host:
     """A fake `/sandboxes` that refuses a request without the token header."""
 
-    def __init__(self, listing: list[dict[str, object]], raw: bytes | None = None) -> None:
+    def __init__(
+        self,
+        listing: list[dict[str, object]],
+        raw: bytes | None = None,
+        persist_status: int = 204,
+    ) -> None:
         body = raw if raw is not None else json.dumps({"sandboxes": listing}).encode()
+        #: Every write-back asked for: (path, JSON body).
+        self.posts: list[tuple[str, dict[str, object]]] = []
+        posts = self.posts
 
         class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802 - the stdlib's name
+                sent = self.rfile.read(int(self.headers.get("content-length", 0)))
+                if self.headers.get("x-sandbox-host-token") != TOKEN:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                posts.append((self.path, json.loads(sent)))
+                self.send_response(persist_status)
+                self.end_headers()
+
             def do_GET(self) -> None:  # noqa: N802 - the stdlib's name
                 if self.headers.get("x-sandbox-host-token") != TOKEN:
                     self.send_response(401)
@@ -519,3 +537,186 @@ async def test_check_live_reports_the_dry_runs_exit_code(tmp_path: Path, host: l
     }
     (row,) = _run("check_live.py", env)
     assert row["rsync_rc"] not in (None, 0), row
+
+
+# --- backup_all.py: the write-back between restarting the API and the hosts ---
+
+
+def _backup(env: dict[str, str]) -> tuple[list[dict[str, object]], int]:
+    """Run backup_all.py the way an operator does; its rows and its exit status."""
+    out = subprocess.run(
+        [sys.executable, "-"],
+        input=(SCRIPTS / "backup_all.py").read_text(),
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], **env},
+    )
+    rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+    return rows, out.returncode
+
+
+def _backup_env(tmp_path: Path, h: _Host) -> dict[str, str]:
+    return {
+        "SANDBOX_HOST_ROOT": str(tmp_path / "live"),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path / "nfs"),
+        "CHECK_HOST_URL": h.url,
+        "HOST_TOKEN": TOKEN,
+    }
+
+
+def _sandbox_dir(tmp_path: Path, rid: str, *, ready: bool = True) -> Path:
+    root = tmp_path / "live" / rid / "root"
+    root.mkdir(parents=True)
+    if ready:
+        (tmp_path / "live" / rid / ".ready").touch()
+    return root
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_asks_for_a_reconciling_write_back_of_each_sandbox(
+    tmp_path: Path, host: list[_Host]
+):
+    """The same write-back a turn's end asks for — deletions included: an
+    additive copy would bring back what the user deleted."""
+    _file(_sandbox_dir(tmp_path, "r1") / "a.txt", "new", 2_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "old", 1_000)
+    _sandbox_dir(tmp_path, "r2")  # an item never archived yet
+    host.append(
+        _Host([{"remote_id": "r1", "item_id": "it-1"}, {"remote_id": "r2", "item_id": "it-2"}])
+    )
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == [
+        ("/sandboxes/r1/persist", {"delete": True}),
+        ("/sandboxes/r2/persist", {"delete": True}),
+    ]
+    assert [r.get("action") for r in rows[:-1]] == ["persisted", "persisted"]
+    assert rows[-1] == {
+        "pod": rows[-1]["pod"],
+        "done": True,
+        "persisted": 2,
+        "skipped": 0,
+        "failed": 0,
+    }
+    assert code == 0
+
+
+def test_backup_all_leaves_alone_what_has_no_archive_or_is_not_ready(
+    tmp_path: Path, host: list[_Host]
+):
+    """Neither is a reason to stop a restart: the first has nothing to write,
+    the second is a restore still running — the archive already has it all."""
+    _sandbox_dir(tmp_path, "anon")
+    _sandbox_dir(tmp_path, "restoring", ready=False)
+    host.append(
+        _Host(
+            [
+                {"remote_id": "anon", "item_id": None},
+                {"remote_id": "restoring", "item_id": "it-1"},
+            ]
+        )
+    )
+    (tmp_path / "nfs").mkdir()
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert [(r["rid"], r["action"], r["why"]) for r in rows[:-1]] == [
+        ("anon", "skipped", "no_item"),
+        ("restoring", "skipped", "not_ready"),
+    ]
+    assert rows[-1]["skipped"] == 2
+    assert code == 0
+
+
+def test_backup_all_writes_neither_of_two_sandboxes_of_one_item(tmp_path: Path, host: list[_Host]):
+    """One of them is a stale copy and nothing on the pod says which: writing
+    the wrong one replaces the archive with old files and deletes the new."""
+    _sandbox_dir(tmp_path, "r1")
+    _sandbox_dir(tmp_path, "r2")
+    host.append(
+        _Host([{"remote_id": "r1", "item_id": "it-1"}, {"remote_id": "r2", "item_id": "it-1"}])
+    )
+    (tmp_path / "nfs").mkdir()
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert [(r["action"], r["why"]) for r in rows[:-1]] == [("skipped", "duplicate")] * 2
+    assert code == 1, "a person has to look before the host is restarted"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_does_not_write_a_sandbox_the_archive_has_moved_past(
+    tmp_path: Path, host: list[_Host]
+):
+    """The archive holds a NEWER copy of a file this sandbox has: another
+    sandbox of the item wrote after it. This one is the stale one."""
+    _file(_sandbox_dir(tmp_path, "old") / "a.txt", "stale", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "current", 2_000)
+    _file(_sandbox_dir(tmp_path, "fine") / "b.txt", "new", 2_000)
+    _file(tmp_path / "nfs" / "it-2" / "b.txt", "old", 1_000)
+    host.append(
+        _Host([{"remote_id": "old", "item_id": "it-1"}, {"remote_id": "fine", "item_id": "it-2"}])
+    )
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == [("/sandboxes/fine/persist", {"delete": True})]
+    assert (rows[0]["action"], rows[0]["why"]) == ("skipped", "archive_newer")
+    assert rows[1]["action"] == "persisted", "one stale sandbox does not stop the others"
+    assert code == 1
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_says_which_write_back_the_host_refused_and_goes_on(
+    tmp_path: Path, host: list[_Host]
+):
+    _sandbox_dir(tmp_path, "r1")
+    _sandbox_dir(tmp_path, "r2")
+    host.append(
+        _Host(
+            [{"remote_id": "r1", "item_id": "it-1"}, {"remote_id": "r2", "item_id": "it-2"}],
+            persist_status=500,
+        )
+    )
+    (tmp_path / "nfs").mkdir()
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert [p for p, _ in host[0].posts] == ["/sandboxes/r1/persist", "/sandboxes/r2/persist"]
+    assert [r["action"] for r in rows[:-1]] == ["failed", "failed"]
+    assert "500" in str(rows[0]["why"])
+    assert rows[-1]["failed"] == 2
+    assert code == 1
+
+
+def test_backup_all_that_cannot_reach_its_host_says_so_and_fails(tmp_path: Path):
+    """Printing nothing and exiting 0 would let the pipeline restart the host."""
+    env = {
+        "SANDBOX_HOST_ROOT": str(tmp_path),
+        "SANDBOX_HOST_NFS_ROOT": str(tmp_path),
+        "CHECK_HOST_URL": "http://localhost:1",
+    }
+    rows, code = _backup(env)
+    assert len(rows) == 1 and "error" in rows[0], rows
+    assert code == 1
+
+
+def test_backup_all_sends_the_token_and_goes_past_the_pods_proxy(tmp_path: Path, host: list[_Host]):
+    """Without the token the fake host answers 401; through the pod's proxy the
+    request never reaches it at all (both seen on 2026-12-02)."""
+    host.append(_Host([]))
+    (tmp_path / "nfs").mkdir()
+    env = {**_backup_env(tmp_path, host[0]), "http_proxy": "http://localhost:1"}
+
+    rows, code = _backup(env)
+    assert rows[-1].get("done") is True and code == 0, rows
+
+    del env["HOST_TOKEN"]
+    rows, code = _backup(env)
+    assert rows[0].get("status") == 401 and code == 1, rows

@@ -604,7 +604,23 @@ RCA 的 system prompt 是純 markdown，存在
      `close_all` 要寫進還活著的 host；兩邊同時重啟時，host 先走的那些 sandbox，`close_all` 拿到
      `SandboxNotFound` 就跳過——API log 只留一行 `sandbox-http: POST /persist transport error`，
      沒寫回的檔案不會有其他紀錄。
-  2. **重啟 host 前確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
+  2. **重啟 host 前，把每個活著的 sandbox 寫回一次（含刪除）。** 第 1 步只寫回了有 API pod
+     握著的 sandbox；這一步補上其餘的，並把「最後一次寫回到 host 被重啟」的間隔縮到幾十秒。
+     CI 裡緊接在第 1 步之後、host rollout 之前跑：
+     ```bash
+     PODS=$(kubectl get pods -n <ns> -l app=sandbox-host -o name)   # label 以你們的 manifest 為準
+     for p in $PODS; do
+       kubectl exec -i -n <ns> $p -- env HOST_TOKEN=<token> python - < backup_all.py || FAILED=1
+     done
+     [ -z "$FAILED" ] && kubectl rollout restart -n <ns> deploy/sandbox-host
+     ```
+     `backup_all.py` 對每個 sandbox 要求和 turn 結束時相同的寫回，每個 sandbox 印一行結果。
+     結束碼是 1 時**不要重啟 host**：有寫回失敗，或有它不敢寫的 sandbox——同一個 item 在這台 pod
+     上有兩份（`duplicate`），或存檔裡的檔案比它新（`archive_newer`，它是舊的那一份）。寫了舊的
+     那一份會用舊檔蓋掉存檔、並刪掉存檔裡新的檔案，所以交給人看：通常是把舊的那一份刪掉
+     （`DELETE /sandboxes/<rid>`）再重跑。沒有 item 的（`no_item`）和還在還原的（`not_ready`）
+     只會被略過，不擋重啟。
+  3. **想看細節時，確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
      腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
      只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：
      ```bash
@@ -624,14 +640,14 @@ RCA 的 system prompt 是純 markdown，存在
      could not be checked」（查不到的 pod 不算沒問題）和「the comparison itself failed」（比對失敗不算
      沒有差異）；`check_packs.py` 最後一行 `pack_older_than_tree` 是 0。
      哪一段有東西就先別重啟 host，各段的意思見腳本開頭的說明。
-  3. NFS 上每個 item 旁邊有 `<item>.persisted`：最後一次**成功**寫回的時間、寫入的 sandbox（rid）、
+  4. NFS 上每個 item 旁邊有 `<item>.persisted`：最後一次**成功**寫回的時間、寫入的 sandbox（rid）、
      host pod。`check_live.py` 會讀它（`persisted_age_s`、`last_writer_is_self`）。寫回失敗時它不變；
      `.gen` 的修改時間則是最後一次**開始**寫回。
-  4. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING
+  5. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING
      （`kubectl logs -n <ns> -l app=sandbox-host --since=1h | grep -E 'skipped: |reconcile of item'`）：
      `skipped: sandbox not ready`、`skipped: no item for this sandbox`（這兩種完全沒寫），以及
      `reconcile of item … refused`（工作目錄是空的、存檔不是：只做了只加不刪的複製，刪除沒有套用到存檔）。
-  5. **`node_modules`、`.venv` 不在存檔裡**，新 sandbox 依 lock 檔重建（plan-host-persist-stamp
+  6. **`node_modules`、`.venv` 不在存檔裡**，新 sandbox 依 lock 檔重建（plan-host-persist-stamp
      Part B；`.venv` 在環境啟動時由 `uv sync` 建，`node_modules` 在有人執行 `pnpm install`、例如 WUI
      重新建置時才裝回來）。所以 host 重啟不會讓它們「退回舊版」，只會讓下一次用到時多花一次安裝的時間；
      `check_live.py` 比對時也排除它們，不會因此顯示「還沒備份」。
