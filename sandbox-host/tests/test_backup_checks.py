@@ -727,6 +727,8 @@ def _stamp(tmp_path: Path, item: str, rid: str) -> None:
     (tmp_path / "nfs" / f"{item}.persisted").write_text(json.dumps({"rid": rid, "ts": "x"}))
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
 def test_backup_all_does_not_write_a_sandbox_the_stamp_says_is_not_the_last_writer(
     tmp_path: Path, host: list[_Host]
 ):
@@ -832,7 +834,7 @@ def test_backup_all_fails_when_the_hosts_sandbox_is_not_under_its_root(
     rows, code = _backup(_backup_env(tmp_path, host[0]))
 
     assert host[0].posts == []
-    assert rows[0]["action"] == "failed" and "root" in str(rows[0]["why"])
+    assert len(rows) == 1 and "root" in str(rows[0]["error"]), rows
     assert code == 1
 
 
@@ -853,3 +855,108 @@ def test_backup_all_with_no_archive_configured_fails(tmp_path: Path, host: list[
     rows, code = _backup(env)
     assert len(rows) == 1 and "SANDBOX_HOST_NFS_ROOT" in str(rows[0]["error"])
     assert code == 1
+
+
+# The question backup_all.py asks of each sandbox: "would my reconciling
+# write-back destroy anything in the archive that I do not have?" — one test
+# per row of the table in its header.
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_writes_a_sandbox_that_restored_and_has_not_written_yet(
+    tmp_path: Path, host: list[_Host]
+):
+    """The stamp still names the sandbox BEFORE this one — reaped after its last
+    write-back; a restore writes no stamp. This one is the item's only sandbox,
+    and nothing in the archive is missing from it or newer than it: writing it
+    back loses nothing. Refusing it blocked every restart that met a freshly
+    reopened item (review of round 4's fix)."""
+    live = _sandbox_dir(tmp_path, "r2")
+    _file(live / "kept.txt", "same", 1_000)
+    _file(live / "edited.txt", "after", 2_000)
+    _file(live / "new.txt", "x", 2_000)
+    _file(tmp_path / "nfs" / "it-1" / "kept.txt", "same", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "edited.txt", "before", 1_000)
+    _stamp(tmp_path, "it-1", "r1-reaped")
+    host.append(_Host([{"remote_id": "r2", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == [("/sandboxes/r2/persist", {"delete": True})]
+    assert rows[0]["action"] == "persisted" and code == 0, rows
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_does_not_write_over_a_newer_copy_another_sandbox_stamped(
+    tmp_path: Path, host: list[_Host]
+):
+    """Another sandbox wrote last AND the archive holds a newer copy of a file."""
+    _file(_sandbox_dir(tmp_path, "stale") / "a.txt", "old", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "theirs", 2_000)
+    _stamp(tmp_path, "it-1", "the-other")
+    host.append(_Host([{"remote_id": "stale", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert (rows[0]["action"], rows[0]["why"]) == ("skipped", "other_writer")
+    assert code == 1
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_with_no_stamp_writes_when_only_the_archive_has_extra_files(
+    tmp_path: Path, host: list[_Host]
+):
+    """Without a stamp, a file only the archive has is far more often one the
+    user deleted here than one another sandbox added, and nothing can tell
+    them apart: the write-back goes on, as it did before there were stamps."""
+    _file(_sandbox_dir(tmp_path, "r1") / "a.txt", "same", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "same", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "deleted-here.txt", "x", 1_000)
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert rows[0]["action"] == "persisted" and code == 0, rows
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_passes_over_a_sandbox_reaped_since_it_was_listed(
+    tmp_path: Path, host: list[_Host]
+):
+    """The list is read once and the loop can run long: the host's idle reaper
+    takes a sandbox in between — writing it back itself. Not a failure, and no
+    reason to hold the restart; the others are still written."""
+    _sandbox_dir(tmp_path, "still-here")
+    (tmp_path / "nfs").mkdir()
+    host.append(
+        _Host(
+            [
+                {"remote_id": "reaped", "item_id": "it-1"},
+                {"remote_id": "still-here", "item_id": "it-2"},
+            ]
+        )
+    )
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert (rows[0]["rid"], rows[0]["action"], rows[0]["why"]) == ("reaped", "skipped", "gone")
+    assert rows[1]["action"] == "persisted"
+    assert code == 0
+
+
+def test_backup_alls_copy_of_the_excludes_is_the_hosts():
+    """Parity, the host as the oracle: what the comparison leaves out is what
+    the archive never holds."""
+    tree = ast.parse((SCRIPTS / "backup_all.py").read_text())
+    (copy,) = [
+        ast.literal_eval(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "EXCLUDE" for t in node.targets)
+    ]
+    assert copy == [f"--exclude={name}" for name in ENVIRONMENTS]

@@ -438,13 +438,13 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
             )
 
     def _hand_over_if_anothers(self, cache: Path, uid: int) -> None:
-        """Runs in a worker thread, so two of these can meet on ONE cache — two
-        sandboxes of an item, or a walk still going for a sandbox just killed.
-        Overlapped, each chowns to its own uid and whichever ends last leaves the
-        first level its own over deeper entries that are the other's: the one
-        state the first-level check cannot see (review round 4). One at a time
-        per cache — what the event loop gave for free while this ran on it —
-        and the check is made INSIDE the lock, against what the last walk left.
+        """One hand-over per cache at a time, the check made inside the lock.
+
+        Kept in step with the host twin, where it matters: there two sandboxes
+        of an item hold DIFFERENT pooled uids, and overlapping walks leave the
+        first level one uid's over deeper entries another's (review round 4).
+        Here a cache has one handle and one uid — a function of the item — so
+        two walks chown to the same owner and the lock only saves the second.
 
         A `threading.Lock`, held by the thread: a cancelled `exec` stops waiting
         for its walk but does not stop it."""

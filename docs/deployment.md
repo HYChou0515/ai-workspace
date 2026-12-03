@@ -619,15 +619,20 @@ RCA 的 system prompt 是純 markdown，存在
      `backup_all.py` 對每個 sandbox 要求和 turn 結束時相同的寫回，每個 sandbox 印一行結果。
      結束碼是 1 時**不要重啟 host**：有寫回失敗，或有它不敢寫的 sandbox——
      - `duplicate`：同一個 item 在這台 pod 上有兩份，其中一份是舊的，腳本分不出是哪一份。
-     - `other_writer`：存檔的 `<item>.persisted` 記著最後寫入的是**別的** sandbox，這一份是舊的。
-     - `archive_newer`：沒有 `.persisted` 可看時（host 還不會寫它）的替代判斷——存檔裡有檔案
-       比它新。這只是跡象：把舊檔解壓縮或 `cp -p` 蓋過新檔也會長這樣。
+     - `other_writer`：存檔的 `<item>.persisted` 記著最後寫入的是**別的** sandbox，而且存檔裡有
+       這一份沒有的檔案、或比它新的檔案——寫回去會把那些弄掉。（最後寫入的是別人、但存檔裡
+       沒有這種檔案時照寫：剛從存檔還原、還沒寫回過的 sandbox 就是這樣。）
+     - `archive_newer`：這個 item 沒有 `.persisted` 可看時（#1043 之前的 host 不寫；升級後還沒
+       寫回過的 item 也沒有）的替代判斷——存檔裡有檔案比它新。
+
+     這兩種都只表示「寫回去可能弄掉東西」，不是「這一份一定是舊的」：`.persisted` 記的是最後
+     寫入者，不是哪一份比較新；把舊檔解壓縮或 `cp -p` 蓋過新檔也會讓存檔看起來比較新。
 
      寫了舊的那一份會用舊檔蓋掉存檔、並刪掉存檔裡新的檔案，所以交給人看。確定是舊的那一份
      （這個 item 另有一個 sandbox 在用）才刪掉它（`DELETE /sandboxes/<rid>`，**不寫回**）再重跑；
      如果它是這個 item 唯一的 sandbox，刪掉就是丟掉它還沒寫回的東西，先用下一步的
-     `check_live.py` 看差在哪些檔案。沒有 item 的（`no_item`）和還在還原的（`not_ready`）只會被
-     略過，不擋重啟。
+     `check_live.py` 看差在哪些檔案。沒有 item 的（`no_item`）、還在還原的（`not_ready`）、跑到
+     一半已被回收的（`gone`，回收時 host 自己會寫回）只會被略過，不擋重啟。
   3. **想看細節時，確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
      腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
      只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：
