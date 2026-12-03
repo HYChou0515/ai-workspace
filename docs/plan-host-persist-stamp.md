@@ -149,11 +149,12 @@ host 不設 log level，WARNING 以下進不了 pod log，所以用 WARNING。�
 
 - `_own_cache`：快取**第一層內容**裡有任何一項的擁有者不是現在的 uid 時，把**整個目錄樹**轉過去；都是現在的 uid 時只動最上層，平常只多一次 `scandir`。最上層目錄本身不算訊號：每次 exec 都會把它轉給現在的 uid（review 第 1 輪）。uv 快取和 pnpm store 用同一段，兩份都有。
 - 轉移**由下往上**走，第一層最後才轉：走到一半中斷（pod 死掉、出錯）時第一層還是舊 uid 的，下一次 exec 會重走；由上往下走的話，中斷後看起來已經轉完，深層的檔案永遠轉不過去（review 第 2 輪）。走的途中消失的項目略過，不中斷整次轉移。不跟著連結走，也不轉連結指向的東西。
+- 轉移在 `exec` 的前置步驟（`_before_exec`）裡用背景執行緒跑，不在同步的 `_exec_argv` 裡：在那裡走整棵樹會讓同一台 pod 上所有 sandbox 停住（review 第 3 輪）。`_exec_argv` 遇到還沒交接好的快取不走、直接降級。
 - `_release_cache`（最後一個 sandbox 結束時交還給服務）對 pnpm store 同樣適用。
 
 ### 4. 快取壞了只會變慢（app）
 
-- `ensure_project_env`：`uv sync` 失敗時，用不讀快取的方式重試一次；重試成功就繼續，並留一行 WARNING 指出是哪個 item 的快取有問題。兩次都失敗才丟 `ProjectEnvError`，錯誤訊息同時列出兩次的原因。逾時（124）和找不到 `uv`（127）不重試：那兩種不是快取造成的，重試只會讓失敗多等一次（review 第 1 輪）。
+- `ensure_project_env`：`uv sync` 失敗時，用不讀快取的方式重試一次（不是 `--no-cache`，而是指到 workspace 外、先清空用完即刪的 `--cache-dir`——`--no-cache` 的暫存會落在 workspace 裡，review 第 3 輪）；重試成功就繼續，並留一行 WARNING 指出是哪個 item 的快取有問題。兩次都失敗才丟 `ProjectEnvError`，錯誤訊息同時列出兩次的原因。逾時（124）和找不到 `uv`（127）不重試：那兩種不是快取造成的，重試只會讓失敗多等一次（review 第 1 輪）。
 - 目的：快取的任何問題（擁有權、損毀、寫到一半）的代價是慢一次，不是「整個 item 不能用、要管理員動手」。
 
 ### 5. 讓 AI 知道規則（app）
@@ -275,13 +276,22 @@ pod 什麼都不印、和 exec 沒跑起來的 pod 分不出來（每台結尾�
 不會保留（app 端 mirror 不存 `.git/`，從說明拿掉）；124／127 只留 `agent/exit_codes.py` 一個名字。
 P10 在改正後的文字上重量：對照組 2/8、有說明 5/8（見 Phases 表 P10）。
 
-**三輪之後仍未處理、等 user 決定**（兩個都要換機制，超過三輪預算）：
+**三輪之後剩下的兩個 medium**（user 2026-12-03：兩個都修，只針對這些改動再 review 一輪）：
 - P9 的 `uv sync --no-cache` 把下載暫存在 `$TMPDIR`，而兩份 isolated 都把 `TMPDIR` 設成 workspace：
-  重試中途被打斷（逾時、Stop、SIGTERM）時留下的 `.tmpXXXX` 會寫回存檔、算進額度。候選修法：
-  重試改用 workspace 外、用完即刪的空快取目錄（`--cache-dir`）。
+  重試中途被打斷（逾時、Stop、SIGTERM）時留下的 `.tmpXXXX` 會寫回存檔、算進額度。**修法**：重試
+  改用 `--cache-dir "$SANDBOX_HOME/.uv-retry"`（workspace 旁邊的 per-sandbox home，不走訪、不備份、
+  跟 sandbox 一起回收），先清空、用完刪掉。實測（真的 uv，同一份 lock，0.8 秒後 SIGTERM）：
+  `--no-cache` 在 workspace 留下約 20 MB 的 `.tmpXXXX`；改用外面的 `--cache-dir` 之後 workspace 裡
+  沒有下載檔。兩種都會留一個很小的 `uv-….lock`，那是 uv 平常就有的行為。
 - 快取交接在 `_exec_argv`（同步）裡走整棵樹、卡住 host 的 event loop；host 的 uid pool 先發最近
-  釋放的 uid，重開時換 uid 是常態，所以不是罕見情況（本機量測：2 萬項約 0.4 秒、37 萬項約 2.5 秒）。
-  候選修法：搬到 async 路徑、用 `asyncio.to_thread` 跑。
+  釋放的 uid，重開時換 uid 是常態（本機量測：2 萬項約 0.4 秒、37 萬項約 2.5 秒）。**修法**：`exec`
+  在組指令前 `await _before_exec(handle)`，交接在那裡用 `asyncio.to_thread` 跑；`_exec_argv` 裡的
+  `_own_cache` 不再走整棵，遇到仍是別的 uid 的快取就拒絕，走既有的降級（這個 sandbox 用自己的
+  快取、重新下載）。兩份都改。
+
+**同一天另外加的**：`sandbox-host/scripts/backup_all.py`（user 2026-12-03）——CI 在重啟 API 之後、
+重啟 host 之前，對每台 host pod 的每個 sandbox 要求一次含刪除的寫回；同一個 item 有兩份、或存檔
+比它新的不寫並讓 CI 失敗。步驟寫在 `docs/deployment.md`。
 
 **CI**：每次推送觸發的 CI 都依「review 先、CI 後」取消了，最終 sha 上還沒跑。
 

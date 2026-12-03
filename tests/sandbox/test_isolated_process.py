@@ -584,7 +584,7 @@ async def test_a_cache_left_by_another_uid_is_handed_over_whole(tmp_path) -> Non
     deep.write_text("ref: refs/heads/main")
     chowns.clear()
 
-    sb._exec_argv(h, ["true"])
+    await _env_after_handover(sb, h)
 
     assert {(deep, uid), (deep.parent, uid), (deep.parent.parent, uid)} <= set(chowns), chowns
 
@@ -597,7 +597,7 @@ async def test_a_cache_already_owned_by_the_uid_is_not_walked(tmp_path) -> None:
     (cache / "sdists-v9" / "x").write_text("x")
     chowns.clear()
 
-    sb._exec_argv(h, ["true"])
+    await _env_after_handover(sb, h)
 
     assert not [p for p, _ in chowns if cache in p.parents], chowns
 
@@ -613,7 +613,7 @@ async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_pa
     (cache / "planted").symlink_to(outside / "secret")
     chowns.clear()
 
-    sb._exec_argv(h, ["true"])
+    await _env_after_handover(sb, h)
 
     touched = [p for p, _ in chowns]
     assert cache / "planted" in touched, "the link itself is the cache's"
@@ -650,7 +650,7 @@ async def test_a_cache_handed_back_to_the_service_is_not_walked_when_its_content
     monkeypatch.setattr(Path, "lstat", top_is_the_services)
     chowns.clear()
 
-    sb._exec_argv(h, ["true"])
+    await _env_after_handover(sb, h)
 
     assert not [p for p, _ in chowns if cache in p.parents], chowns
 
@@ -670,7 +670,7 @@ async def test_the_handover_reaches_the_first_level_last(tmp_path) -> None:
     (cache / "wheels-v5").mkdir()
     chowns.clear()
 
-    sb._exec_argv(h, ["true"])
+    await _env_after_handover(sb, h)
 
     walked = [p for p, _ in chowns if cache in p.parents]
     first_level = [i for i, p in enumerate(walked) if p.parent == cache]
@@ -697,7 +697,86 @@ async def test_an_entry_that_vanishes_mid_handover_does_not_stop_it(tmp_path) ->
 
     sb._chown_runner = runner
 
-    env = sb._exec_argv(h, ["true"])[2]
+    await sb._before_exec(h)  # must not raise
 
-    assert Path(env["UV_CACHE_DIR"]) == cache, "a vanished entry must not cost the cache"
+    assert cache / "gone" not in seen
     assert cache / "kept" in seen
+
+
+# --- the hand-over runs off the event loop (review round 3) ---
+
+
+async def _env_after_handover(sandbox, handle) -> dict[str, str]:
+    """What an exec does, in its order: caches handed over, then the command built."""
+    await sandbox._before_exec(handle)
+    return sandbox._exec_argv(handle, ["true"])[2]
+
+
+async def test_the_handover_runs_off_the_event_loop(tmp_path) -> None:
+    """It walks the item's whole cache. Inside `_exec_argv` that walk ran ON the
+    loop, so every sandbox on the pod stood still for it — and with a pooled,
+    last-freed-first uid a reopen usually draws another uid, so it was the
+    common case, not the rare one (review round 3: 0.4 s for 20k entries)."""
+    import threading
+
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    threads: list[int] = []
+    sb._chown_runner = lambda p, u: threads.append(threading.get_ident())
+
+    await sb._before_exec(h)
+
+    assert threads, "the cache was another uid's, so it is handed over"
+    assert threading.get_ident() not in threads, "and not on the loop's thread"
+
+
+async def test_building_the_command_never_walks_a_cache(tmp_path, caplog) -> None:
+    """`_exec_argv` is synchronous: whatever it does, the loop waits for. A cache
+    that is still another uid's when it gets there is NOT walked — this sandbox
+    falls back to a cache of its own (slower, as for any cache it cannot
+    prepare) and says so."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    chowns.clear()
+
+    with caplog.at_level("WARNING"):
+        env = sb._exec_argv(h, ["true"])[2]
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+    assert Path(env["UV_CACHE_DIR"]) != cache, "it must not be pointed at files it cannot read"
+    assert any("cannot prepare the shared uv cache" in r.getMessage() for r in caplog.records)
+
+
+async def test_exec_hands_caches_over_before_it_builds_the_command(tmp_path) -> None:
+    """The line that applies it: without the step in `exec`, every cache another
+    uid left behind is simply never handed over."""
+    from workspace_app.sandbox.local_process import LocalProcessSandbox
+
+    order: list[str] = []
+
+    class _Stop(Exception):
+        pass
+
+    class _Traced(LocalProcessSandbox):
+        async def _before_exec(self, handle) -> None:
+            order.append("before")
+
+        def _exec_argv(self, handle, cmd):
+            order.append("argv")
+            raise _Stop
+
+    sandbox = _Traced(root_dir=tmp_path / "sb")
+    handle = await sandbox.create(SandboxSpec())
+
+    with pytest.raises(_Stop):
+        await sandbox.exec(handle, ["true"])
+
+    assert order == ["before", "argv"]

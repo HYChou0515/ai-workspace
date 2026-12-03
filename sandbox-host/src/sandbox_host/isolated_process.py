@@ -448,11 +448,46 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         uid's, read off the first level: the top is no signal, because
         `_release_cache` gives it back to the service on every last kill, and
         judged by it every reopen walked the whole tree on the event loop
-        (review round 1). When the pool hands the same uid back, nothing walks."""
+        (review round 1). When the pool hands the same uid back, nothing walks.
+
+        The hand-over itself is `_before_exec`'s, off the event loop: this runs
+        inside the synchronous `_exec_argv`, where a walk of the whole cache
+        stood every sandbox on the pod still (review round 3). A cache that is
+        STILL another uid's here is therefore not walked but refused — the
+        caller falls back as for any cache it cannot prepare — rather than
+        pointing the command at files it cannot read."""
         uid = self._identities[handle.id].uid
         if self._contents_owned_by_another(cache, uid):
-            self._hand_over(cache, uid)
+            raise PermissionError(f"{cache} holds another uid's files and was not handed over")
         self._own_privately(cache, uid)
+
+    async def _before_exec(self, handle: SandboxHandle) -> None:
+        """Hand the item's caches over to this sandbox's uid, in a worker thread.
+
+        The walk is one chown per entry of the item's whole cache. The pool
+        hands out the last-freed uid first, so a reopen usually draws another
+        uid and this is the common case, not the rare one. Per cache, so one
+        that cannot be handed over does not cost the other; a failure is left to
+        `_own_cache`, which refuses the cache and lets the exec go on without."""
+        await super()._before_exec(handle)
+        identity = self._identities.get(handle.id)
+        if identity is None:
+            return  # not ours: `_exec_argv` is the one that says so
+        for name in _ITEM_CACHES:
+            cache = self._root / name / self._cache_key(handle)
+            try:
+                await asyncio.to_thread(self._hand_over_if_anothers, cache, identity.uid)
+            except OSError:
+                logger.warning(
+                    "isolated_process: cannot hand the cache at %s over to uid %d",
+                    cache,
+                    identity.uid,
+                    exc_info=True,
+                )
+
+    def _hand_over_if_anothers(self, cache: Path, uid: int) -> None:
+        if cache.is_dir() and self._contents_owned_by_another(cache, uid):
+            self._hand_over(cache, uid)
 
     @staticmethod
     def _contents_owned_by_another(cache: Path, uid: int) -> bool:

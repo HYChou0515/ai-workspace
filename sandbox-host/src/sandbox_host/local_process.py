@@ -977,6 +977,13 @@ class LocalProcessSandbox:
             return handle.id
         return key
 
+    async def _before_exec(self, handle: SandboxHandle) -> None:
+        """What an exec needs done first that must NOT run on the event loop.
+
+        `_exec_argv` is synchronous — whatever it does, every sandbox on the pod
+        waits for — so slow work belongs here, awaited by `exec` just before it.
+        Nothing to do on this backend."""
+
     def _own_cache(self, handle: SandboxHandle, cache: Path) -> None:
         """Hook: the base needs no ownership work — every exec here runs as this
         process. `IsolatedProcessSandbox` overrides it, because the uid that has
@@ -1390,6 +1397,7 @@ class LocalProcessSandbox:
                     ).encode(),
                 )
             env = scrub_tool_env(env or {})
+        await self._before_exec(handle)
         argv, sub_cwd, base_env = self._exec_argv(handle, cmd, as_tool=as_tool)
         # A caller may name its own TOTAL wall-clock budget for one command.
         # `uv sync` does: a cold start downloads a whole dependency stack, and

@@ -100,6 +100,30 @@ _SYNC = [
     "--inexact",
 ]
 
+#: The same sync, reading NOTHING the item's cache holds (plan-host-persist-stamp
+#: P9): into a cache of its own, emptied first and removed after.
+#:
+#: Not `--no-cache`. That puts uv's temporary cache under `$TMPDIR`, which both
+#: isolated backends set to the WORKSPACE — so a retry cut short (its budget,
+#: Stop, the pod going away) left the whole download there as `.tmpXXXX`: in the
+#: file tree, in the quota, and in the archive for good (measured with a real
+#: uv: 20 MB after a SIGTERM; with `--cache-dir` elsewhere, nothing). The
+#: per-sandbox home is beside the workspace, never walked or archived, and goes
+#: with the sandbox. A backend that names no home gets a private `mktemp` dir
+#: under `/tmp` — spelled out, because a bare `mktemp -d` follows `$TMPDIR` too.
+#:
+#: Emptied FIRST: a retry that was itself cut short leaves this half-written,
+#: and the retry exists to read nothing that could be broken.
+_SYNC_RETRY = [
+    "sh",
+    "-c",
+    'PATH="${PATH#"$SANDBOX_JAILBIN:"}"; export PATH; '
+    'd="${SANDBOX_HOME:+$SANDBOX_HOME/.uv-retry}"; '
+    '[ -n "$d" ] || d=$(mktemp -d /tmp/uv-retry.XXXXXX) || exit 1; '
+    'rm -rf "$d"; "$@" --cache-dir "$d"; rc=$?; rm -rf "$d"; exit "$rc"',
+    *_SYNC[3:],
+]
+
 
 #: The sync's own TOTAL wall-clock budget, in seconds.
 #:
@@ -158,7 +182,7 @@ async def ensure_project_env(
         # broken one costs one slow sync.
         first = result
         result = await sandbox.exec(
-            handle, [*_SYNC, "--no-cache"], on_output=on_output, exec_timeout=_SYNC_BUDGET
+            handle, _SYNC_RETRY, on_output=on_output, exec_timeout=_SYNC_BUDGET
         )
         if result.exit_code == 0:
             logger.warning(

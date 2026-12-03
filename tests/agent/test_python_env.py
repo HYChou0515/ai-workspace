@@ -15,7 +15,12 @@ import asyncio
 import pytest
 
 from workspace_app.agent.context import AgentToolContext
-from workspace_app.agent.python_env import _SYNC, ProjectEnvError, ensure_project_env
+from workspace_app.agent.python_env import (
+    _SYNC,
+    _SYNC_RETRY,
+    ProjectEnvError,
+    ensure_project_env,
+)
 from workspace_app.sandbox.protocol import ExecResult, SandboxHandle, SandboxSpec
 
 
@@ -53,7 +58,7 @@ class _Recording:
         # The retry without the cache (P9) answers like the first sync unless a
         # test says otherwise: a failure the cache did not cause — no wheel, no
         # uv, no lock — fails the same way twice. Only the cache case differs.
-        if key == (*_SYNC, "--no-cache") and key not in self._results:
+        if key == tuple(_SYNC_RETRY) and key not in self._results:
             key = tuple(_SYNC)
         return self._results.get(key, ExecResult(exit_code=0, stdout=b"ok"))
 
@@ -123,7 +128,12 @@ async def test_an_environment_that_cannot_be_prepared_stops_the_turn() -> None:
     assert "no wheel for this platform" in str(caught.value), "uv's own words must survive"
 
 
-_RETRY = (*_SYNC, "--no-cache")
+_RETRY = tuple(_SYNC_RETRY)
+
+
+def _syncs(sb: _Recording) -> list[tuple[str, ...]]:
+    """Every `uv sync` the sandbox was asked to run, first try or retry."""
+    return [tuple(c) for c in sb.calls if "sync" in c]
 
 
 async def test_a_sync_the_cache_broke_is_retried_without_it(caplog) -> None:
@@ -132,7 +142,7 @@ async def test_a_sync_the_cache_broke_is_retried_without_it(caplog) -> None:
     with nothing short of an administrator deleting it (2026-12-02). A cache is
     only there to be fast: a broken one costs one slow sync, not the item
     (docs/plan-host-persist-stamp.md P9). Measured (V5): an unreadable cache
-    fails `uv sync --frozen --inexact` with exit 2, `--no-cache` then succeeds.
+    fails `uv sync --frozen --inexact` with exit 2; not reading it then succeeds.
     """
     sb = _Recording(
         present={"pyproject.toml"},
@@ -148,7 +158,7 @@ async def test_a_sync_the_cache_broke_is_retried_without_it(caplog) -> None:
     with caplog.at_level("WARNING"):
         await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
 
-    assert [tuple(c) for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [tuple(_SYNC), _RETRY]
+    assert _syncs(sb) == [tuple(_SYNC), _RETRY]
     (line,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert "Permission denied" in line, "the operator must still learn the cache is broken"
 
@@ -161,7 +171,7 @@ async def test_a_sync_that_works_is_run_once(caplog) -> None:
     with caplog.at_level("WARNING"):
         await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
 
-    assert [c for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [_SYNC]
+    assert _syncs(sb) == [tuple(_SYNC)]
     assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
@@ -201,7 +211,7 @@ async def test_a_failure_no_cache_can_cause_is_not_retried(code: int, why: str) 
     with pytest.raises(ProjectEnvError):
         await ensure_project_env(sb, SandboxHandle(id="s1"))  # ty: ignore[invalid-argument-type]
 
-    assert [c for c in sb.calls if c[: len(_SYNC)] == _SYNC] == [_SYNC], why
+    assert _syncs(sb) == [tuple(_SYNC)], why
 
 
 async def test_preparing_the_environment_is_visible_while_it_happens() -> None:
@@ -530,3 +540,95 @@ async def test_parallel_tool_calls_do_not_wake_two_sandboxes() -> None:
     assert sb.creates == 1, (
         f"one sandbox per context, not one per concurrent tool call: {sb.creates}"
     )
+
+
+# --- where the retry downloads (review round 3) ---
+#
+# The retry is a shell line, so these run it: a real `sh`, and a stand-in `uv`
+# that records what it was given and writes into the cache it was pointed at.
+
+_FAKE_UV = """#!/bin/sh
+printf '%s\\n' "$@" > "$OUT/args"
+while [ $# -gt 0 ]; do
+  if [ "$1" = --cache-dir ]; then cache=$2; fi
+  shift
+done
+ls -A "$cache" 2>/dev/null > "$OUT/cache-at-start"
+mkdir -p "$cache" && echo wheel > "$cache/downloaded"
+exit "${UV_EXIT:-0}"
+"""
+
+
+def _run_retry(tmp_path, *, home: bool = True, uv_exit: int = 0):
+    import os
+    import subprocess
+
+    from workspace_app.agent.python_env import _SYNC_RETRY
+
+    ws, out, bindir = tmp_path / "ws", tmp_path / "out", tmp_path / "bin"
+    for d in (ws, out, bindir):
+        d.mkdir(exist_ok=True)
+    (bindir / "uv").write_text(_FAKE_UV)
+    (bindir / "uv").chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "OUT": str(out),
+        "TMPDIR": str(ws),  # what both isolated backends set: the workspace
+        "UV_EXIT": str(uv_exit),
+    }
+    if home:
+        (tmp_path / "home").mkdir(exist_ok=True)
+        env["SANDBOX_HOME"] = str(tmp_path / "home")
+    done = subprocess.run(list(_SYNC_RETRY), cwd=ws, env=env, capture_output=True, text=True)
+    return done, (out / "args").read_text().split("\n")[:-1], ws, out
+
+
+def test_the_retry_downloads_outside_the_workspace(tmp_path) -> None:
+    """`--no-cache` put uv's temporary cache under `$TMPDIR`, which the isolated
+    backends set to the WORKSPACE: a retry cut short left the whole download
+    there as `.tmpXXXX` — in the file tree, in the quota and in the archive for
+    good (measured with a real uv: 20 MB after a SIGTERM). A cache of its own
+    beside the workspace instead, in the per-sandbox home."""
+    done, args, ws, _out = _run_retry(tmp_path)
+
+    assert done.returncode == 0, done.stderr
+    assert args == ["sync", "--frozen", "--inexact", "--cache-dir", f"{tmp_path}/home/.uv-retry"]
+    assert list(ws.iterdir()) == [], "nothing of the retry is in the workspace"
+
+
+def test_the_retry_takes_its_cache_away_again(tmp_path) -> None:
+    """It exists to be read once; left behind it is a second cache nobody bounds."""
+    _run_retry(tmp_path)
+    assert not (tmp_path / "home" / ".uv-retry").exists()
+
+
+def test_the_retry_starts_from_an_empty_cache(tmp_path) -> None:
+    """A retry that was itself cut short leaves its cache half-written — and the
+    whole point of the retry is to read nothing that could be broken."""
+    stale = tmp_path / "home" / ".uv-retry"
+    stale.mkdir(parents=True)
+    (stale / "half-written").write_text("x")
+
+    _done, _args, _ws, out = _run_retry(tmp_path)
+
+    assert (out / "cache-at-start").read_text() == ""
+
+
+def test_the_retry_reports_uvs_own_exit_code(tmp_path) -> None:
+    """The clean-up after it must not turn a failed sync into a success."""
+    done, _args, _ws, _out = _run_retry(tmp_path, uv_exit=2)
+    assert done.returncode == 2
+    assert not (tmp_path / "home" / ".uv-retry").exists(), "and it still cleans up"
+
+
+def test_a_retry_with_no_sandbox_home_still_stays_out_of_the_workspace(tmp_path) -> None:
+    """A backend that names no home must not make the workspace the fallback."""
+    done, args, ws, _out = _run_retry(tmp_path, home=False)
+
+    assert done.returncode == 0, done.stderr
+    cache = args[args.index("--cache-dir") + 1]
+    assert cache and not cache.startswith(str(ws)), cache
+    assert list(ws.iterdir()) == []
+    import os
+
+    assert not os.path.exists(cache), "a private dir, removed afterwards"
