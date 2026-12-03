@@ -166,6 +166,28 @@ async def test_a_pack_is_made_from_the_local_dir_in_posix_format(
     assert str(ws) in argv
 
 
+async def test_a_pack_leaves_out_the_environments(
+    archive: NfsArchive, runner: _Runner, ws: Path
+) -> None:
+    """The pack is tarred from the live dir; a reopen from it skips rsync, so it
+    must leave out what rsync does (docs/plan-host-persist-stamp.md P8)."""
+    await _reap(archive, "item-1", ws)
+    (argv,) = runner.tars()
+    assert {"--exclude=node_modules", "--exclude=.venv"} <= set(argv)
+
+
+async def test_a_reopen_from_a_pack_leaves_out_the_environments_too(
+    archive: NfsArchive, runner: _Runner, ws: Path, tmp_path: Path
+) -> None:
+    """The extract excludes as well: a pack made before P8 holds environments
+    and stays current until the next persist (review round 1)."""
+    await _reap(archive, "item-1", ws)
+    runner.calls.clear()
+    assert await archive.restore("item-1", tmp_path / "reopened")
+    (extract,) = [a for a in runner.tars() if "-xf" in a]
+    assert {"--exclude=node_modules", "--exclude=.venv"} <= set(extract)
+
+
 @pytest.mark.parametrize("delete", [False, True])
 async def test_persist_says_whether_it_reconciled(
     archive: NfsArchive, ws: Path, delete: bool

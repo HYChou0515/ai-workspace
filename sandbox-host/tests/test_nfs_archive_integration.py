@@ -106,3 +106,109 @@ async def test_a_workspace_restored_from_the_pack_costs_the_next_persist_nothing
     ).stdout
     files = [line for line in sent.splitlines() if line[:2] in (">f", "<f")]
     assert files == [], f"rsync would re-send {len(files)} files after a pack restore"
+
+
+def _workspace_with_environments(ws: Path) -> None:
+    """A workspace holding environments at the top and nested, and look-alikes
+    that are the user's files and must stay (docs/plan-host-persist-stamp.md P8)."""
+    for rel in (
+        "app.py",
+        "node_modules/a/index.js",
+        "web/node_modules/b/index.js",
+        ".venv/lib/site.py",
+        "sub/.venv/bin/python",
+        "docs/node_modules.md",
+        "my_node_modules/keep.js",
+        ".venvrc",
+    ):
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text("x")
+
+
+_USERS = {"app.py", "docs/node_modules.md", "my_node_modules/keep.js", ".venvrc"}
+
+
+def _files(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+
+
+@skip_no_rsync
+async def test_an_environment_never_reaches_the_archive(tmp_path: Path):
+    """Environments are rebuilt from the lockfile in every new sandbox. Restored,
+    a pnpm `node_modules` names a store the new sandbox does not have, and pnpm
+    refuses to proceed (`ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY`)."""
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    archive = NfsArchive(tmp_path / "nfs")
+
+    await archive.persist("item-1", ws, delete=False)
+
+    assert _files(tmp_path / "nfs" / "item-1") == _USERS
+
+
+@skip_no_rsync
+async def test_the_first_reconcile_clears_environments_an_old_archive_holds(tmp_path: Path):
+    """Archives written before P8 hold environments. The next reconcile is the
+    migration: no script, no operator step."""
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    old = tmp_path / "nfs" / "item-1"
+    shutil.copytree(ws, old)  # what the host wrote before P8: everything
+
+    await NfsArchive(tmp_path / "nfs").persist("item-1", ws, delete=True)
+
+    assert _files(old) == _USERS
+
+
+@skip_no_rsync
+async def test_a_restore_from_an_old_archive_brings_no_environment_back(tmp_path: Path):
+    """The first reopen after the deploy restores an archive no reconcile has
+    cleaned yet. A `node_modules` coming back here is exactly the pnpm failure."""
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    shutil.copytree(ws, tmp_path / "nfs" / "item-1")
+
+    out = tmp_path / "new-sandbox"
+    assert await NfsArchive(tmp_path / "nfs").restore("item-1", out)
+
+    assert _files(out) == _USERS
+
+
+@skip_no_rsync
+async def test_a_reopen_from_the_pack_brings_no_environment_back(tmp_path: Path):
+    """The pack is tarred from the LIVE dir, which has its environments. A reopen
+    from it skips rsync entirely, so the tar must leave out what rsync does."""
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    archive = NfsArchive(tmp_path / "nfs")
+    await archive.persist("item-1", ws, delete=True)
+    assert await archive.pack("item-1", ws)
+
+    out = tmp_path / "new-sandbox"
+    assert await archive.restore("item-1", out)
+
+    assert _files(out) == _USERS
+
+
+@skip_no_rsync
+async def test_a_reopen_from_a_pack_made_before_p8_brings_no_environment_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An item reaped BEFORE the deploy holds a pack an old host tarred with its
+    environments in it, and that pack stays current until the next persist —
+    which a reaped item has not had. So the first reopen after the deploy reads
+    exactly that pack (review round 1)."""
+    import sandbox_host.nfs_archive as nfs_archive
+
+    ws = tmp_path / "ws"
+    _workspace_with_environments(ws)
+    archive = NfsArchive(tmp_path / "nfs")
+    monkeypatch.setattr(nfs_archive, "_EXCLUDE", [])  # the host before P8
+    await archive.persist("item-1", ws, delete=True)
+    assert await archive.pack("item-1", ws)
+    monkeypatch.undo()
+
+    out = tmp_path / "new-sandbox"
+    assert await archive.restore("item-1", out)
+
+    assert _files(out) == _USERS

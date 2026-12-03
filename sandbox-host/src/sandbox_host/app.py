@@ -518,14 +518,24 @@ class _HostController:
         standing — checkpoints are what made packing here impossible; every later
         reconcile decides afresh, so one without ``pack`` (a turn ending: the
         sandbox is in use again) or one the archive refused withdraws it."""
+        if self._archive is None:
+            return  # no archive is this deployment's choice, not a lost write
         item = self._item_of.get(rid)
-        if self._archive is None or item is None:
+        if item is None:
+            logger.warning(
+                "host: persist of %s skipped: no item for this sandbox "
+                "(an anonymous create, or a handle this host does not know)",
+                rid,
+            )
             return
         handle = SandboxHandle(id=rid)
         if not await self.sandbox.is_ready(handle):
+            # Answered 204 like a write-back that landed — so say it here, or the
+            # archive stops being written for as long as the marker is missing.
+            logger.warning("host: persist of %s (item %s) skipped: sandbox not ready", rid, item)
             return
         reconciled = await self._archive.persist(
-            item, self.sandbox.workspace_dir(handle), delete=delete
+            item, self.sandbox.workspace_dir(handle), delete=delete, writer=rid
         )
         if pack and reconciled and self._archive.packing:
             self.pack_on_kill.add(rid)

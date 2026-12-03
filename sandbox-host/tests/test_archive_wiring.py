@@ -20,14 +20,18 @@ class _FakeArchive:
     def __init__(self) -> None:
         self.restored: list[tuple[str, str]] = []
         self.persisted: list[tuple[str, str, bool]] = []
+        self.writers: list[str | None] = []
         self.has_archive_for: set[str] = set()  # items with existing archive data
 
     async def restore(self, item_id: str, workspace_dir: Path) -> bool:
         self.restored.append((item_id, str(workspace_dir)))
         return item_id in self.has_archive_for
 
-    async def persist(self, item_id: str, workspace_dir: Path, *, delete: bool) -> bool:
+    async def persist(
+        self, item_id: str, workspace_dir: Path, *, delete: bool, writer: str | None = None
+    ) -> bool:
         self.persisted.append((item_id, str(workspace_dir), delete))
+        self.writers.append(writer)
         return delete
 
 
@@ -67,6 +71,17 @@ async def test_persist_rsyncs_the_item_with_delete_flag():
     assert [(i, d) for i, _, d in archive.persisted] == [("item-42", True), ("item-42", False)]
 
 
+async def test_persist_names_the_sandbox_that_wrote_the_archive():
+    """The stamp's `rid`: two live sandboxes of one item each writing the archive
+    is the case worth catching, and only the writer's id tells them apart."""
+    archive = _FakeArchive()
+    app = make_host_app(MockSandbox(), advertise_url="http://h", archive=archive)
+    async with _client(app) as c:
+        rid = (await c.post("/sandboxes", json={"item_id": "item-42"})).json()["remote_id"]
+        await c.post(f"/sandboxes/{rid}/persist", json={"delete": False})
+    assert archive.writers == [rid]
+
+
 async def test_persist_defaults_to_upload_only():
     archive = _FakeArchive()
     app = make_host_app(MockSandbox(), advertise_url="http://h", archive=archive)
@@ -85,11 +100,28 @@ async def test_persist_is_a_noop_without_an_item_mapping():
     assert archive.persisted == []
 
 
-async def test_persist_is_a_noop_when_no_archive_configured():
+async def test_a_persist_with_no_item_to_write_says_so(caplog):
+    """An archive is wired but this sandbox names no item (an anonymous create,
+    or a handle this host no longer knows): the write-back goes nowhere and the
+    caller still gets 204."""
+    app = make_host_app(MockSandbox(), advertise_url="http://h", archive=_FakeArchive())
+    async with _client(app) as c:
+        rid = (await c.post("/sandboxes", json={})).json()["remote_id"]
+        with caplog.at_level("WARNING"):
+            await c.post(f"/sandboxes/{rid}/persist", json={"delete": True})
+    (line,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert rid in line and "no item" in line
+
+
+async def test_persist_is_a_noop_when_no_archive_configured(caplog):
+    """No archive is a deployment's choice, not a lost write-back: nothing to say."""
     app = make_host_app(MockSandbox(), advertise_url="http://h")  # archive=None
     async with _client(app) as c:
         rid = (await c.post("/sandboxes", json={"item_id": "i"})).json()["remote_id"]
-        assert (await c.post(f"/sandboxes/{rid}/persist", json={"delete": True})).status_code == 204
+        with caplog.at_level("WARNING"):
+            r = await c.post(f"/sandboxes/{rid}/persist", json={"delete": True})
+        assert r.status_code == 204
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
 
 
 async def test_kill_drops_the_item_mapping_so_a_later_persist_is_a_noop():
@@ -149,3 +181,17 @@ async def test_persist_is_gated_on_readiness():
         backend._ready.discard(rid)  # simulate a mid-restore / not-yet-ready sandbox
         assert (await c.post(f"/sandboxes/{rid}/persist", json={"delete": True})).status_code == 204
     assert archive.persisted == []  # gated out
+
+
+async def test_a_persist_skipped_for_readiness_says_so(caplog):
+    """The skip answers 204 like a write-back that landed, so without a line the
+    archive silently stops being written for as long as the marker is missing."""
+    backend = MockSandbox()
+    app = make_host_app(backend, advertise_url="http://h", archive=_FakeArchive())
+    async with _client(app) as c:
+        rid = (await c.post("/sandboxes", json={"item_id": "item-42"})).json()["remote_id"]
+        backend._ready.discard(rid)
+        with caplog.at_level("WARNING"):
+            await c.post(f"/sandboxes/{rid}/persist", json={"delete": True})
+    (line,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert rid in line and "item-42" in line and "not ready" in line

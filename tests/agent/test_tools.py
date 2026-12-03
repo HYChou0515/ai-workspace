@@ -1034,3 +1034,21 @@ async def test_ask_knowledge_base_books_its_slot_before_anything_that_can_raise(
     with pytest.raises(RuntimeError):
         await ask_knowledge_base_impl(RunContextWrapper(ctx), "q")
     assert ctx.subagent_citations["ask_knowledge_base"] == [[]]
+
+
+def test_exec_says_where_a_setting_has_to_live_to_last():
+    """P10 (docs/plan-host-persist-stamp.md): environments are rebuilt in every
+    new sandbox and `~` starts empty, so a setting an agent puts there works for
+    one sandbox and is gone after a restart (user, 2026-12-02). The description
+    the model is SENT must say where a setting lasts.
+
+    Measured, scripts/check_settings_survive_p10.py (qwen3-14b, two rounds, 8
+    runs per arm, asked to point pnpm at a mirror "so it still applies next
+    time"): without the paragraph 2/8 kept it in the project — 5 ran `pnpm
+    config set`, which writes `~`, 1 set nothing; with it 8/8 wrote the
+    project's `.npmrc`. This test guards that the text is SENT; the script is
+    what shows it works."""
+    from workspace_app.agent.tools import EXEC_SETTINGS_LAST
+
+    desc = _tool_named("exec").description or ""
+    assert " ".join(EXEC_SETTINGS_LAST.split()) in " ".join(desc.split())

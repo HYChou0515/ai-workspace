@@ -78,6 +78,9 @@ async def test_purge_removes_the_items_pack_and_generation(
     monkeypatch.setattr("os.replace", died)
     with pytest.raises(SystemExit):
         _host_archive_class()(root, runner=_rsync_free)._new_generation("work-item:1")
+    # …and the persist stamp's tmp, stopped before ITS rename.
+    with pytest.raises(SystemExit):
+        _host_archive_class()(root, runner=_rsync_free)._write_stamp("work-item:1", {})
     monkeypatch.undo()
 
     async def tar_dies(argv: list[str]) -> tuple[int, bytes]:
@@ -87,7 +90,8 @@ async def test_purge_removes_the_items_pack_and_generation(
     with pytest.raises(SystemExit):
         await _host_archive_class()(root, runner=tar_dies).pack("work-item:1", tmp_path)
     tmps = [n for n in os.listdir(root) if n.endswith(".tmp")]
-    assert len(tmps) == 2, os.listdir(root)
+    assert len(tmps) == 3, os.listdir(root)
+    assert "work-item:1.persisted" in os.listdir(root)
 
     await fs.purge("work-item:1")
 
@@ -108,7 +112,8 @@ async def test_purge_leaves_every_other_items_files(tmp_path: Path) -> None:
     await fs.purge("a")
 
     gone = before - {p.name for p in root.iterdir()}
-    assert all(n == "a" or n == "a.gen" or n.startswith("a.pack.") for n in gone), gone
+    assert all(n in ("a", "a.gen", "a.persisted") or n.startswith("a.pack.") for n in gone), gone
+    assert "a.persisted" in gone
     assert "a.pack.notes.txt" not in gone
     assert not any(n.startswith(("a.pack.x", "ab", "b")) for n in gone), gone
 

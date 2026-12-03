@@ -12,6 +12,13 @@ from __future__ import annotations
 import logging
 
 from ..sandbox.protocol import ExecResult, OutputSink, Sandbox, SandboxHandle
+from .exit_codes import NOT_FOUND, TIMEOUT
+
+#: Failures a retry without the cache cannot fix — no `uv` to run (127), and a
+#: timeout, which costs the most: a sync
+#: that ran out of `_SYNC_BUDGET` retried would hold the turn, and the item's
+#: env lock, for twice that (review round 1).
+_NOT_RETRIED = frozenset({TIMEOUT, NOT_FOUND})
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +100,33 @@ _SYNC = [
     "--inexact",
 ]
 
+#: The same sync, reading NOTHING the item's cache holds (plan-host-persist-stamp
+#: P9): into a cache of its own, emptied first and — when the sync runs to
+#: its end — removed after.
+#:
+#: Not `--no-cache`. That puts uv's temporary cache under `$TMPDIR`, which both
+#: isolated backends set to the WORKSPACE — so a retry cut short (its budget,
+#: Stop, the pod going away) left the whole download there as `.tmpXXXX`: in the
+#: file tree, in the quota, and in the archive for good (measured with a real
+#: uv: 20 MB after a SIGTERM; with `--cache-dir` elsewhere, no download — only
+#: the small `uv-<hash>.lock` any sync leaves). The per-sandbox home is beside
+#: the workspace, never walked or archived, and goes with the sandbox; a retry
+#: cut short leaves its cache THERE until the next retry empties it. A backend
+#: that names no home gets a name of its own under `/tmp` from `mktemp` —
+#: spelled out, because a bare `mktemp -d` follows `$TMPDIR` too.
+#:
+#: Emptied FIRST: a retry that was itself cut short leaves this half-written,
+#: and the retry exists to read nothing that could be broken.
+_SYNC_RETRY = [
+    "sh",
+    "-c",
+    'PATH="${PATH#"$SANDBOX_JAILBIN:"}"; export PATH; '
+    'd="${SANDBOX_HOME:+$SANDBOX_HOME/.uv-retry}"; '
+    '[ -n "$d" ] || d=$(mktemp -d /tmp/uv-retry.XXXXXX) || exit 1; '
+    'rm -rf "$d"; "$@" --cache-dir "$d"; rc=$?; rm -rf "$d"; exit "$rc"',
+    *_SYNC[3:],
+]
+
 
 #: The sync's own TOTAL wall-clock budget, in seconds.
 #:
@@ -143,6 +177,40 @@ async def ensure_project_env(
     # what they like and `uv add` is the route we recommend — not that we quietly
     # undo them. uv's own flag, so nothing here has to model the difference.
     result = await sandbox.exec(handle, _SYNC, on_output=on_output, exec_timeout=_SYNC_BUDGET)
+    if result.exit_code != 0 and result.exit_code not in _NOT_RETRIED:
+        # Once more, NOT reading the cache (docs/plan-host-persist-stamp.md P9).
+        # The cache outlives the sandbox, so a broken one — an owner this uid
+        # cannot use, a half-written entry — otherwise failed every exec of the
+        # item until someone deleted it by hand. It is only there to be fast; a
+        # broken one costs one slow sync.
+        first = result
+        result = await sandbox.exec(
+            handle, _SYNC_RETRY, on_output=on_output, exec_timeout=_SYNC_BUDGET
+        )
+        if result.exit_code == 0:
+            logger.warning(
+                "python_env: the sync failed and succeeded without the cache - "
+                "the item's uv cache is likely broken: %s",
+                ProjectEnvError(first),
+            )
+        else:
+            # Both reasons, the first first: where the index cannot be reached,
+            # the retry — which must re-download — fails on a fetch, and alone
+            # that would hide the first run's real reason (review round 1).
+            result = ExecResult(
+                exit_code=result.exit_code,
+                stderr=b"\n".join(
+                    part
+                    for part in (
+                        first.stderr,
+                        first.stdout,
+                        b"--- and again without the cache ---",
+                        result.stderr,
+                        result.stdout,
+                    )
+                    if part
+                ),
+            )
     if result.exit_code != 0:
         # uv creates the environment BEFORE it fails — a missing lock still
         # leaves a working interpreter with none of the packages. That

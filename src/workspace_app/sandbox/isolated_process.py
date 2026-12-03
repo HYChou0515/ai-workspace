@@ -27,13 +27,14 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 
 import xxhash
 
 from ..capacity.cgroup_usage import Target
-from .local_process import _HOME, LocalProcessSandbox, _validate_sandbox_id
+from .local_process import _HOME, _UV_CACHE, LocalProcessSandbox, _validate_sandbox_id
 from .protocol import EnforcedLimits, SandboxHandle, SandboxSpec
 
 logger = logging.getLogger(__name__)
@@ -297,6 +298,8 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         )
         self._acl_runner: AclRunner = acl_runner or _run_setfacl
         self._chown_runner: ChownRunner = chown_runner or _run_chown
+        # One hand-over per cache at a time (see `_hand_over_if_anothers`).
+        self._handover_locks: dict[Path, threading.Lock] = {}
         # docs/plan-capacity-usage.md §6.5: whose each sandbox this process made
         # is — its usage rows are attributed to the labels its spec carried.
         self._usage_labels: dict[str, dict[str, str]] = {}
@@ -402,8 +405,73 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         `.home` has, for the same reason.
 
         0700 is what makes the key's guarantee real: a cache only the tenant
-        that filled it can read is the entire argument for keeping one."""
-        self._own_privately(cache, self._uid_for(handle.id))
+        that filled it can read is the entire argument for keeping one.
+
+        A cache last filled under ANOTHER uid is handed over whole, not just its
+        top dir — the host twin's P6 (docs/plan-host-persist-stamp.md). Here the
+        uid is a function of the item, so that happens only when `uid_base` /
+        `uid_range` change; then everything inside is still the old uid's and
+        `uv sync` dies on `Permission denied`. Only when the CONTENTS are another
+        uid's, read off the first level — the host twin learned the top is no
+        signal (review round 1); the same rule here keeps the two in step.
+
+        The hand-over itself is `_before_exec`'s, off the event loop (the host
+        twin's review round 3): this runs inside the synchronous `_exec_argv`.
+        A cache that is STILL another uid's here is not walked but refused, and
+        the caller falls back as for any cache it cannot prepare."""
+        uid = self._uid_for(handle.id)
+        if self._contents_owned_by_another(cache, uid):
+            raise PermissionError(f"{cache} holds another uid's files and was not handed over")
+        self._own_privately(cache, uid)
+
+    async def _before_exec(self, handle: SandboxHandle) -> None:
+        """Hand the item's uv cache over to this item's uid, in a worker thread:
+        the walk is one chown per entry of the whole cache. A failure is left to
+        `_own_cache`, which refuses the cache and lets the exec go on without."""
+        await super()._before_exec(handle)
+        try:
+            cache = self._root / _UV_CACHE / self._cache_key(handle)
+            await asyncio.to_thread(self._hand_over_if_anothers, cache, self._uid_for(handle.id))
+        except (OSError, ValueError):
+            logger.warning(
+                "isolated_process: cannot hand the uv cache of %r over", handle.id, exc_info=True
+            )
+
+    def _hand_over_if_anothers(self, cache: Path, uid: int) -> None:
+        """One hand-over per cache at a time, the check made inside the lock.
+
+        Kept in step with the host twin, where it matters: there two sandboxes
+        of an item hold DIFFERENT pooled uids, and overlapping walks leave the
+        first level one uid's over deeper entries another's (review round 4).
+        Here a cache has one handle and one uid — a function of the item — so
+        two walks chown to the same owner and the lock only saves the second.
+
+        A `threading.Lock`, held by the thread: a cancelled `exec` stops waiting
+        for its walk but does not stop it."""
+        with self._handover_locks.setdefault(cache, threading.Lock()):
+            if cache.is_dir() and self._contents_owned_by_another(cache, uid):
+                self._hand_over(cache, uid)
+
+    @staticmethod
+    def _contents_owned_by_another(cache: Path, uid: int) -> bool:
+        """Does anything at the cache's first level belong to someone else?"""
+        with os.scandir(cache) as entries:
+            return any(e.stat(follow_symlinks=False).st_uid != uid for e in entries)
+
+    def _hand_over(self, root: Path, uid: int) -> None:
+        """Every entry under ``root`` to ``uid``. `os.walk` does not descend a
+        symlinked dir and `chown_runner` does not follow a link: a link the last
+        tenant planted pointing outside the cache changes owner itself, and
+        nothing it points at does.
+
+        BOTTOM-UP, so the first level — what `_contents_owned_by_another` reads
+        — changes last: a walk cut short leaves that level the old uid's and
+        the next exec walks again (the host twin's review round 2). An entry
+        that vanished under the walk needs no owner, so it is skipped."""
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for name in (*dirnames, *filenames):
+                with contextlib.suppress(FileNotFoundError):
+                    self._chown_runner(Path(dirpath) / name, uid)
 
     # NOTE: no `_release_cache` override here, deliberately — see the base
     # class's hook. This backend's uid is `uid_base + xxhash(item_id) %

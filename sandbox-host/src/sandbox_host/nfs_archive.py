@@ -33,12 +33,15 @@ the tree": slow, never wrong. Every name it writes sits BESIDE the item dir, whe
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import shutil
+import socket
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,15 @@ def _check_item(item_id: str) -> str:
 # Recursive, copy symlinks as symlinks, preserve permissions + mtimes, and
 # devices/specials — but deliberately NOT owner/group (see module docstring).
 _RSYNC_FLAGS = "-rlptD"
+
+#: What the archive never holds, at any depth: environments, rebuilt from the
+#: lockfile in every new sandbox (docs/plan-host-persist-stamp.md P8). Restored,
+#: a pnpm `node_modules` names a store the new sandbox does not have and pnpm
+#: refuses to go on; a `.venv` names its old path in every script. Matched by
+#: NAME, file or dir, because tar (the pack) has no dirs-only exclude and the
+#: three copies must agree — a file literally named so is not backed up either.
+ENVIRONMENTS = ("node_modules", ".venv")
+_EXCLUDE = [f"--exclude={name}" for name in ENVIRONMENTS]
 
 _GEN_RE = re.compile(r"[0-9a-f]{32}")
 # `<item>.pack.<uuid>.tmp`: one per pack being written, so two never share one.
@@ -104,6 +116,7 @@ class NfsArchive:
         workspace_dir: Path,
         *,
         delete: bool,
+        writer: str | None = None,
     ) -> bool:
         """rsync the sandbox's local working dir → the item's NFS archive. With
         ``delete`` the archive is reconciled to match exactly (turn-end / reap /
@@ -113,10 +126,15 @@ class NfsArchive:
         Every call first moves the item to a new generation, so any pack made
         before it stops being chosen. Returns whether a reconcile RAN — the one
         state after which the tree is a copy of the dir, and so the only one a
-        pack may follow."""
+        pack may follow.
+
+        A persist that completes leaves ``<item>.persisted`` beside the tree:
+        when, which sandbox (``writer``), which host pod, and whether it
+        reconciled. Success is otherwise silent, so this file is the only record
+        of how current the archive is and who last wrote it."""
         dst = self._item_dir(item_id)
         await asyncio.to_thread(dst.mkdir, parents=True, exist_ok=True)
-        await asyncio.to_thread(self._new_generation, item_id)
+        gen = await asyncio.to_thread(self._new_generation, item_id)
         # #492 safety valve: a ``--delete`` from an EMPTY source over a NON-empty
         # archive wipes durable data — the exact disaster this feature exists to
         # prevent. An empty source is indistinguishable here from a silently-failed
@@ -129,13 +147,40 @@ class NfsArchive:
         # defence-in-depth for the residual "rsync restore exited 0 but copied
         # nothing" edge.
         reconcile = delete and not await self._would_wipe(Path(workspace_dir), dst)
-        argv = [self._rsync, _RSYNC_FLAGS]
+        if delete and not reconcile:
+            logger.warning(
+                "archive: reconcile of item %s from %s refused: the working dir is "
+                "empty and the archive is not; copying additively, deletions not applied",
+                item_id,
+                writer,
+            )
+        argv = [self._rsync, _RSYNC_FLAGS, *_EXCLUDE]
         if reconcile:
-            argv.append("--delete")
+            # `--delete-excluded` too: an archive written before P8 still holds
+            # environments, and plain `--delete` leaves excluded paths alone
+            # (measured, V6). The reconcile is what clears them, no migration.
+            argv += ["--delete", "--delete-excluded"]
         # Trailing slashes: copy the CONTENTS of workspace_dir into the item dir.
         argv += [f"{workspace_dir}/", f"{dst}/"]
         await self._invoke(argv)
+        stamp: dict[str, object] = {
+            "ts": datetime.now(UTC).isoformat(),
+            "rid": writer,
+            "pod": socket.gethostname(),
+            "delete": delete,
+            "reconciled": reconcile,
+            "gen": gen,
+        }
+        await asyncio.to_thread(self._write_stamp, item_id, stamp)
         return reconcile
+
+    def _write_stamp(self, item_id: str, stamp: dict[str, object]) -> None:
+        """Replace ``<item>.persisted`` atomically (tmp + rename). The tmp is
+        named per write: two persists of one item are not ordered, and a shared
+        tmp name made the second rename find nothing (the `.gen` lesson, P7)."""
+        tmp = self._root / f"{item_id}.persisted.{uuid.uuid4().hex}.tmp"
+        tmp.write_text(json.dumps(stamp))
+        os.replace(tmp, self._root / f"{item_id}.persisted")
 
     async def pack(self, item_id: str, workspace_dir: Path) -> bool:
         """tar the local dir into ``<item>.pack.<gen>-<bytes>.tar``, named after
@@ -153,7 +198,18 @@ class NfsArchive:
             return False
         tmp = self._root / f"{item_id}.pack.{uuid.uuid4().hex}.tmp"
         rc, err = await self._run(
-            [self._tar, "--format=posix", "-C", str(workspace_dir), "-cf", str(tmp), "."]
+            [
+                self._tar,
+                "--format=posix",
+                # The live dir has its environments; a reopen from this pack
+                # skips rsync, so the pack must leave out what rsync does.
+                *_EXCLUDE,
+                "-C",
+                str(workspace_dir),
+                "-cf",
+                str(tmp),
+                ".",
+            ]
         )
         try:
             if rc != 0:
@@ -242,10 +298,13 @@ class NfsArchive:
 
     @staticmethod
     def _is_empty(path: Path) -> bool:
-        """True when ``path`` has no entries (or does not exist) — the guard basis
-        for refusing a destructive reconcile from a vanished/half-restored dir."""
+        """True when ``path`` has nothing the archive keeps (or does not exist) —
+        the guard basis for refusing a destructive reconcile from a vanished /
+        half-restored dir. The environments count as nothing: the archive never
+        takes them, so a dir holding only `.venv` transfers nothing and would
+        reconcile the archive to empty (review round 3)."""
         try:
-            return not any(path.iterdir())
+            return all(p.name in ENVIRONMENTS for p in path.iterdir())
         except FileNotFoundError:
             return True
 
@@ -260,7 +319,9 @@ class NfsArchive:
         await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
         if self._pack and await self._restore_from_pack(item_id, target):
             return True
-        await self._invoke([self._rsync, _RSYNC_FLAGS, f"{src}/", f"{target}/"])
+        # Excluded here too: an archive no reconcile has cleaned since P8 still
+        # holds environments, and the first reopen after the deploy reads it.
+        await self._invoke([self._rsync, _RSYNC_FLAGS, *_EXCLUDE, f"{src}/", f"{target}/"])
         return True
 
     async def _restore_from_pack(self, item_id: str, target: Path) -> bool:
@@ -276,8 +337,11 @@ class NfsArchive:
         pack = await asyncio.to_thread(self._whole_pack, item_id, gen)
         if pack is None:
             return False
+        # Excluded on the way OUT too: a pack an old host made before P8 holds
+        # environments and stays current until the item's next persist — so the
+        # first reopen after the deploy, of an item reaped before it, reads one.
         rc, err = await self._run(
-            [self._tar, "-C", str(target), "-xf", str(pack), "--no-same-owner"]
+            [self._tar, *_EXCLUDE, "-C", str(target), "-xf", str(pack), "--no-same-owner"]
         )
         if rc == 0:
             return True

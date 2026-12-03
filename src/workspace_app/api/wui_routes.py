@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 from specstar.types import ResourceIDNotFoundError, ResourceIsDeletedError
 
 from ..agent.context import AgentToolContext
+from ..agent.exit_codes import TIMEOUT as EXIT_TIMED_OUT
 from ..apps.catalog import finalize_tool_grants
 from ..apps.subagents import SubagentDef
 from ..sandbox.protocol import ExecResult, Sandbox, SandboxSpec
@@ -63,10 +64,8 @@ from .wui_usage import WuiUsage
 
 logger = logging.getLogger(__name__)
 
-# What a backend returns when it killed the command on its own deadline
-# (`ExecResult.exit_code`'s documented convention).
-EXIT_TIMED_OUT = 124
-# Ours, for a stream that ended without the command reporting. The page needs a
+# Ours, for a stream that ended without the command reporting (a backend's own
+# deadline is `exit_codes.TIMEOUT`). The page needs a
 # non-zero code to show a failure, and inventing `1` would read as "the build
 # failed" when what failed was reaching it.
 EXIT_STREAM_BROKE = -1

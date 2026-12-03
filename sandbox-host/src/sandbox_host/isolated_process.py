@@ -23,13 +23,14 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
-from .local_process import _HOME, _TOOL_HOME, _TOOL_PATH, _UV_CACHE, LocalProcessSandbox
+from .local_process import _HOME, _ITEM_CACHES, _TOOL_HOME, _TOOL_PATH, LocalProcessSandbox
 from .protocol import EnforcedLimits, ExecResult, OutputSink, SandboxHandle, SandboxSpec
 
 # cgroup v2 cpu.max uses a fixed 100ms accounting period.
@@ -296,6 +297,8 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         self._identities: dict[str, _Identity] = {}
         self._acl_runner: AclRunner = acl_runner or _run_setfacl
         self._chown_runner: ChownRunner = chown_runner or _run_chown
+        # One hand-over per cache at a time (see `_hand_over_if_anothers`).
+        self._handover_locks: dict[Path, threading.Lock] = {}
         self._run_as: RunAs = run_as or _run_as
         self._alloc_lock = asyncio.Lock()
         # docs/plan-tool-identity-secrets.md: the group every sandbox's TOOL uid
@@ -439,8 +442,89 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         `.home` has, for the same reason.
 
         0700 is what makes the key's guarantee real: a cache only the tenant
-        that filled it can read is the entire argument for keeping one."""
-        self._own_privately(cache, self._identities[handle.id].uid)
+        that filled it can read is the entire argument for keeping one.
+
+        A cache last filled under ANOTHER uid is handed over whole, not just its
+        top dir: everything inside is still that uid's, and `uv sync` died on
+        `sdists-v9/.git: Permission denied` in front of every exec of the item
+        (docs/plan-host-persist-stamp.md P6). Only when the CONTENTS are another
+        uid's, read off the first level: the top is no signal, because
+        `_release_cache` gives it back to the service on every last kill, and
+        judged by it every reopen walked the whole tree on the event loop
+        (review round 1). When the pool hands the same uid back, nothing walks.
+
+        The hand-over itself is `_before_exec`'s, off the event loop: this runs
+        inside the synchronous `_exec_argv`, where a walk of the whole cache
+        stood every sandbox on the pod still (review round 3). A cache that is
+        STILL another uid's here is therefore not walked but refused — the
+        caller falls back as for any cache it cannot prepare — rather than
+        pointing the command at files it cannot read."""
+        uid = self._identities[handle.id].uid
+        if self._contents_owned_by_another(cache, uid):
+            raise PermissionError(f"{cache} holds another uid's files and was not handed over")
+        self._own_privately(cache, uid)
+
+    async def _before_exec(self, handle: SandboxHandle) -> None:
+        """Hand the item's caches over to this sandbox's uid, in a worker thread.
+
+        The walk is one chown per entry of the item's whole cache. The pool
+        hands out the last-freed uid first, so a reopen usually draws another
+        uid and this is the common case, not the rare one. Per cache, so one
+        that cannot be handed over does not cost the other; a failure is left to
+        `_own_cache`, which refuses the cache and lets the exec go on without."""
+        await super()._before_exec(handle)
+        identity = self._identities.get(handle.id)
+        if identity is None:
+            return  # not ours: `_exec_argv` is the one that says so
+        for name in _ITEM_CACHES:
+            cache = self._root / name / self._cache_key(handle)
+            try:
+                await asyncio.to_thread(self._hand_over_if_anothers, cache, identity.uid)
+            except OSError:
+                logger.warning(
+                    "isolated_process: cannot hand the cache at %s over to uid %d",
+                    cache,
+                    identity.uid,
+                    exc_info=True,
+                )
+
+    def _hand_over_if_anothers(self, cache: Path, uid: int) -> None:
+        """Runs in a worker thread, so two of these can meet on ONE cache — two
+        sandboxes of an item, or a walk still going for a sandbox just killed.
+        Overlapped, each chowns to its own uid and whichever ends last leaves the
+        first level its own over deeper entries that are the other's: the one
+        state the first-level check cannot see (review round 4). One at a time
+        per cache — what the event loop gave for free while this ran on it —
+        and the check is made INSIDE the lock, against what the last walk left.
+
+        A `threading.Lock`, held by the thread: a cancelled `exec` stops waiting
+        for its walk but does not stop it."""
+        with self._handover_locks.setdefault(cache, threading.Lock()):
+            if cache.is_dir() and self._contents_owned_by_another(cache, uid):
+                self._hand_over(cache, uid)
+
+    @staticmethod
+    def _contents_owned_by_another(cache: Path, uid: int) -> bool:
+        """Does anything at the cache's first level belong to someone else?"""
+        with os.scandir(cache) as entries:
+            return any(e.stat(follow_symlinks=False).st_uid != uid for e in entries)
+
+    def _hand_over(self, root: Path, uid: int) -> None:
+        """Every entry under ``root`` to ``uid``. `os.walk` does not descend a
+        symlinked dir and `chown_runner` does not follow a link: a link the last
+        tenant planted pointing outside the cache changes owner itself, and
+        nothing it points at does.
+
+        BOTTOM-UP, so the first level — what `_contents_owned_by_another` reads
+        — changes last: a walk cut short (the pod dies, an error) leaves that
+        level the old uid's, and the next exec walks again. Top-down, a cut
+        walk looked finished for good (review round 2). An entry that vanished
+        under the walk (a sibling sandbox of the item removing a temp dir)
+        needs no owner, so it is skipped rather than ending the walk."""
+        for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+            for name in (*dirnames, *filenames):
+                with contextlib.suppress(FileNotFoundError):
+                    self._chown_runner(Path(dirpath) / name, uid)
 
     def _release_cache(self, handle: SandboxHandle) -> None:
         """Hand the item's cache back to THIS SERVICE when its LAST sandbox ends.
@@ -469,10 +553,11 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         )
         if still_live:
             return
-        cache = self._root / _UV_CACHE / key
-        if cache.is_dir():
-            with contextlib.suppress(OSError):
-                self._own_privately(cache, os.getuid())
+        for name in _ITEM_CACHES:  # the uv cache and the pnpm store (P7)
+            cache = self._root / name / key
+            if cache.is_dir():
+                with contextlib.suppress(OSError):
+                    self._own_privately(cache, os.getuid())
 
     def _ensure_home(self, handle: SandboxHandle, root: Path) -> Path:
         """The base makes the dir; here it also has to be OWNED correctly.
@@ -587,9 +672,16 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONSAFEPATH"] = "1"
         # Nothing that points at the agent's environment: its PATH heads with a
-        # shim into the project venv, and these name that venv and uv's cache.
+        # shim into the project venv, and these name that venv, uv's cache and
+        # the item's pnpm store (0700 to the agent's uid: a tool would get EACCES).
         env["PATH"] = _TOOL_PATH
-        for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "SANDBOX_JAILBIN"):
+        for name in (
+            "VIRTUAL_ENV",
+            "UV_PROJECT_ENVIRONMENT",
+            "UV_CACHE_DIR",
+            "SANDBOX_JAILBIN",
+            "npm_config_store_dir",
+        ):
             env.pop(name, None)
         assert self._tool_gid is not None  # a tool uid exists only with a group
         wrapped = _setpriv_cgroup_argv(

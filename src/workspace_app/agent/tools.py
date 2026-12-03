@@ -215,6 +215,29 @@ async def exec_impl(ctx: RunContextWrapper[AgentToolContext], cmd: list[str]) ->
     return _exec_result_text(ctx.context, "exec", result, note=note)
 
 
+#: Where a setting has to live to outlast the sandbox (docs/plan-host-persist-stamp.md
+#: P10). What is installed is rebuilt and `~` starts empty, so
+#: a setting put there works once and is gone after a restart. One constant, so
+#: the live check (scripts/check_settings_survive_p10.py) measures exactly the
+#: text that ships. Asked to point pnpm at a mirror "so it still applies next
+#: time" (qwen3-14b, two rounds, 8 runs per arm): without it 2/8 kept it in the
+#: project — 5 ran `pnpm config set`, which writes `~`, 1 set nothing; with it,
+#: 8/8 wrote the project's `.npmrc`. That was the text before review rounds 2-3
+#: corrected it (node_modules is not reinstalled at start; `git config` dropped):
+#: on this text, one more round of 8 per arm gave 2/8 without it and 5/8 with it
+#: (1 wrote `~`, 2 set nothing).
+EXEC_SETTINGS_LAST = (
+    "The workspace's files stay with it from one environment to the next; what "
+    "is installed is rebuilt: the Python environment from the project's lock "
+    "when the environment starts, `node_modules` when `pnpm install` runs, and "
+    "`~` starts empty. So a setting that has to last goes in the project's own "
+    "files: `.npmrc` beside `package.json`, `pyproject.toml` or `uv.toml`. "
+    "Packages that have to last are added with "
+    "`uv add` or `pnpm add`, which record them in the lock."
+)
+exec_impl.__doc__ = (exec_impl.__doc__ or "").rstrip() + "\n\n    " + EXEC_SETTINGS_LAST + "\n"
+
+
 def _third_party_from_shell(
     actx: AgentToolContext, cmd: list[str], result: ExecResult
 ) -> str | None:

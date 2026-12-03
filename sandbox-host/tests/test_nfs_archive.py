@@ -10,6 +10,9 @@ in the integration test.
 
 from __future__ import annotations
 
+import json
+import socket
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -81,6 +84,35 @@ async def test_persist_delete_refuses_to_wipe_archive_from_an_empty_source(
     assert "--delete" not in argv  # the destructive reconcile was refused
 
 
+async def test_a_refused_reconcile_says_so(archive: NfsArchive, tmp_path: Path, caplog):
+    """The valve keeps the archive, so the user's deletions never reach it — and
+    the write-back still succeeds. Without a line, "I deleted that file and it
+    came back" has nothing to point at."""
+    archived = tmp_path / "nfs" / "item-1"
+    archived.mkdir(parents=True)
+    (archived / "precious.txt").write_text("hours of work")
+    empty_ws = tmp_path / "ws"
+    empty_ws.mkdir()
+    with caplog.at_level("WARNING"):
+        await archive.persist("item-1", empty_ws, delete=True, writer="rid-1")
+    (line,) = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "item-1" in line and "rid-1" in line and "empty" in line
+
+
+@pytest.mark.parametrize("delete", [True, False])
+async def test_an_ordinary_persist_says_nothing(
+    archive: NfsArchive, tmp_path: Path, caplog, delete: bool
+):
+    (tmp_path / "nfs" / "item-1").mkdir(parents=True)
+    (tmp_path / "nfs" / "item-1" / "old.txt").write_text("x")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "new.txt").write_text("y")
+    with caplog.at_level("WARNING"):
+        await archive.persist("item-1", ws, delete=delete, writer="rid-1")
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
 async def test_persist_delete_still_reconciles_from_a_non_empty_source(
     archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
 ):
@@ -93,6 +125,46 @@ async def test_persist_delete_still_reconciles_from_a_non_empty_source(
     await archive.persist("item-1", ws, delete=True)
     (argv,) = runner.calls
     assert "--delete" in argv
+
+
+async def test_a_successful_persist_leaves_a_stamp_beside_the_tree(
+    archive: NfsArchive, tmp_path: Path
+):
+    """What an operator reads to tell WHEN the archive was last written and BY
+    WHOM — the host logs nothing on success, so without it a stale archive and a
+    current one look the same. Beside the tree, never in it: a file in the tree
+    would be restored into the user's workspace and deleted by the next
+    reconcile."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("x")
+    before = datetime.now(UTC)
+    await archive.persist("item-1", ws, delete=True, writer="rid-1")
+    stamp = json.loads((tmp_path / "nfs" / "item-1.persisted").read_text())
+    assert stamp["rid"] == "rid-1"
+    assert stamp["pod"] == socket.gethostname()
+    assert stamp["delete"] is True
+    assert stamp["reconciled"] is True
+    assert stamp["gen"] == (tmp_path / "nfs" / "item-1.gen").read_text().strip()
+    assert before <= datetime.fromisoformat(stamp["ts"]) <= datetime.now(UTC)
+    assert not (tmp_path / "nfs" / "item-1" / "item-1.persisted").exists()
+
+
+async def test_a_failed_persist_leaves_the_last_successful_stamp(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
+):
+    """The stamp answers "when did a write-back last SUCCEED". A failed rsync
+    moved the generation already, so a stamp written on attempt would report a
+    current archive that is not."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    await archive.persist("item-1", ws, delete=False, writer="rid-1")
+    stamp_path = tmp_path / "nfs" / "item-1.persisted"
+    first = stamp_path.read_text()
+    runner.rc = 23
+    with pytest.raises(RsyncError):
+        await archive.persist("item-1", ws, delete=False, writer="rid-2")
+    assert stamp_path.read_text() == first
 
 
 async def test_persist_delete_reconciles_a_fresh_empty_item(
@@ -142,6 +214,49 @@ async def test_restore_builds_download_rsync_when_archive_exists(
     assert ws.is_dir()  # target created
 
 
+# P8 at the argv level, for CI: the real-rsync tests that prove these flags DO
+# what they claim are integration tests (test_nfs_archive_integration.py).
+_EXCLUDES = {"--exclude=node_modules", "--exclude=.venv"}
+
+
+@pytest.mark.parametrize("delete", [True, False])
+async def test_no_persist_writes_an_environment(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path, delete: bool
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("x")
+    await archive.persist("item-1", ws, delete=delete)
+    (argv,) = runner.calls
+    assert set(argv) >= _EXCLUDES
+    # Only a reconcile clears what an old archive holds: `--delete-excluded`
+    # implies `--delete`, so an additive checkpoint must never carry it.
+    assert ("--delete-excluded" in argv) is delete
+
+
+async def test_a_refused_reconcile_clears_nothing(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
+):
+    """The empty-source valve keeps the archive whole; `--delete-excluded` would
+    take part of it anyway."""
+    (tmp_path / "nfs" / "item-1").mkdir(parents=True)
+    (tmp_path / "nfs" / "item-1" / "precious.txt").write_text("x")
+    empty = tmp_path / "ws"
+    empty.mkdir()
+    await archive.persist("item-1", empty, delete=True)
+    (argv,) = runner.calls
+    assert "--delete" not in argv and "--delete-excluded" not in argv
+
+
+async def test_a_restore_brings_no_environment_back(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
+):
+    (tmp_path / "nfs" / "item-1").mkdir(parents=True)
+    await archive.restore("item-1", tmp_path / "ws")
+    (argv,) = runner.calls
+    assert set(argv) >= _EXCLUDES
+
+
 async def test_restore_is_a_noop_when_nothing_archived(
     archive: NfsArchive, runner: _FakeRunner, tmp_path: Path
 ):
@@ -184,3 +299,21 @@ async def test_default_runner_raises_on_failure(tmp_path: Path):
     archive = NfsArchive(tmp_path / "nfs", rsync="false")  # always rc 1
     with pytest.raises(RsyncError):
         await archive.persist("item-1", ws, delete=False)
+
+
+@pytest.mark.parametrize("env", ["node_modules", ".venv"])
+async def test_a_source_holding_only_an_environment_is_empty_to_the_valve(
+    archive: NfsArchive, runner: _FakeRunner, tmp_path: Path, env: str
+):
+    """The archive never takes the environments (P8), so a working dir holding
+    only `.venv` transfers nothing — and `--delete` would then empty the archive.
+    To the #492 valve that source is as empty as an empty one (review round 3:
+    a silently-empty restore followed by `uv venv` wiped the archive)."""
+    archived = tmp_path / "nfs" / "item-1"
+    archived.mkdir(parents=True)
+    (archived / "precious.txt").write_text("hours of work")
+    ws = tmp_path / "ws"
+    (ws / env / "bin").mkdir(parents=True)
+    await archive.persist("item-1", ws, delete=True)
+    (argv,) = runner.calls
+    assert "--delete" not in argv

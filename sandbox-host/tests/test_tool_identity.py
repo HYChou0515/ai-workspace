@@ -383,5 +383,11 @@ async def test_a_tool_command_points_at_nothing_the_agent_fills(tooled):
     h = await sb.create(SandboxSpec())
     _argv, _cwd, env = sb._exec_argv(h, ["true"], as_tool="erp")
     assert env["PATH"] == _TOOL_PATH
-    for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "SANDBOX_JAILBIN"):
+    for name in (
+        "VIRTUAL_ENV",
+        "UV_PROJECT_ENVIRONMENT",
+        "UV_CACHE_DIR",
+        "SANDBOX_JAILBIN",
+        "npm_config_store_dir",
+    ):
         assert name not in env, name
