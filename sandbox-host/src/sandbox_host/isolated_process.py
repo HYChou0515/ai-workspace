@@ -23,6 +23,7 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -296,6 +297,8 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
         self._identities: dict[str, _Identity] = {}
         self._acl_runner: AclRunner = acl_runner or _run_setfacl
         self._chown_runner: ChownRunner = chown_runner or _run_chown
+        # One hand-over per cache at a time (see `_hand_over_if_anothers`).
+        self._handover_locks: dict[Path, threading.Lock] = {}
         self._run_as: RunAs = run_as or _run_as
         self._alloc_lock = asyncio.Lock()
         # docs/plan-tool-identity-secrets.md: the group every sandbox's TOOL uid
@@ -486,8 +489,19 @@ class IsolatedProcessSandbox(LocalProcessSandbox):
                 )
 
     def _hand_over_if_anothers(self, cache: Path, uid: int) -> None:
-        if cache.is_dir() and self._contents_owned_by_another(cache, uid):
-            self._hand_over(cache, uid)
+        """Runs in a worker thread, so two of these can meet on ONE cache — two
+        sandboxes of an item, or a walk still going for a sandbox just killed.
+        Overlapped, each chowns to its own uid and whichever ends last leaves the
+        first level its own over deeper entries that are the other's: the one
+        state the first-level check cannot see (review round 4). One at a time
+        per cache — what the event loop gave for free while this ran on it —
+        and the check is made INSIDE the lock, against what the last walk left.
+
+        A `threading.Lock`, held by the thread: a cancelled `exec` stops waiting
+        for its walk but does not stop it."""
+        with self._handover_locks.setdefault(cache, threading.Lock()):
+            if cache.is_dir() and self._contents_owned_by_another(cache, uid):
+                self._hand_over(cache, uid)
 
     @staticmethod
     def _contents_owned_by_another(cache: Path, uid: int) -> bool:

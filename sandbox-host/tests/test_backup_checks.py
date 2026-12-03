@@ -720,3 +720,136 @@ def test_backup_all_sends_the_token_and_goes_past_the_pods_proxy(tmp_path: Path,
     del env["HOST_TOKEN"]
     rows, code = _backup(env)
     assert rows[0].get("status") == 401 and code == 1, rows
+
+
+def _stamp(tmp_path: Path, item: str, rid: str) -> None:
+    (tmp_path / "nfs").mkdir(exist_ok=True)
+    (tmp_path / "nfs" / f"{item}.persisted").write_text(json.dumps({"rid": rid, "ts": "x"}))
+
+
+def test_backup_all_does_not_write_a_sandbox_the_stamp_says_is_not_the_last_writer(
+    tmp_path: Path, host: list[_Host]
+):
+    """The case the file comparison cannot see (review round 4): the archive only
+    GAINED a file from the other sandbox — nothing this one has is older — and
+    a reconciling write-back from here would delete it. The stamp names the
+    last writer exactly."""
+    _file(_sandbox_dir(tmp_path, "stale") / "a.txt", "same", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "same", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "report-by-the-other.md", "new", 2_000)
+    _stamp(tmp_path, "it-1", "the-other")
+    host.append(_Host([{"remote_id": "stale", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert (rows[0]["action"], rows[0]["why"], rows[0]["last_writer"]) == (
+        "skipped",
+        "other_writer",
+        "the-other",
+    )
+    assert code == 1
+
+
+def test_backup_all_trusts_the_stamp_over_file_times(tmp_path: Path, host: list[_Host]):
+    """An older file put over a newer archived one (`unzip`, `cp -p`) reads as
+    stale to the file comparison — on the item's only sandbox, where the advice
+    to delete "the stale copy" would throw its work away. The stamp says this
+    sandbox IS the last writer, and that is exact."""
+    _file(_sandbox_dir(tmp_path, "r1") / "a.txt", "unzipped", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "a.txt", "before", 2_000)
+    _stamp(tmp_path, "it-1", "r1")
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == [("/sandboxes/r1/persist", {"delete": True})]
+    assert rows[0]["action"] == "persisted" and code == 0
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_backup_all_compares_a_non_ascii_name_in_any_locale(
+    tmp_path: Path, host: list[_Host], locale: str
+):
+    """In a C locale rsync printed `報告.txt` escaped, the stat of the escaped
+    name failed, and the stale sandbox was written back (review round 4)."""
+    _file(_sandbox_dir(tmp_path, "old") / "報告.txt", "stale", 1_000)
+    _file(tmp_path / "nfs" / "it-1" / "報告.txt", "current", 2_000)
+    host.append(_Host([{"remote_id": "old", "item_id": "it-1"}]))
+
+    rows, code = _backup({**_backup_env(tmp_path, host[0]), "LC_ALL": locale})
+
+    assert host[0].posts == []
+    assert (rows[0]["action"], rows[0]["why"]) == ("skipped", "archive_newer")
+    assert code == 1
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_writes_a_sandbox_whose_files_the_archive_does_not_have_yet(
+    tmp_path: Path, host: list[_Host]
+):
+    """The ordinary case: a file only this sandbox has is not "the archive is
+    newer" — it is what the write-back is for."""
+    _file(_sandbox_dir(tmp_path, "r1") / "sub" / "new.txt", "x", 2_000)
+    (tmp_path / "nfs" / "it-1").mkdir(parents=True)
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert rows[0]["action"] == "persisted" and code == 0, rows
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+def test_backup_all_does_not_write_what_it_could_not_compare(tmp_path: Path, host: list[_Host]):
+    """A comparison that failed says nothing about staleness; writing anyway
+    is `delete: true` from a sandbox nobody checked."""
+    (tmp_path / "live" / "r1").mkdir(parents=True)  # no root/ under it: rsync cannot read it
+    (tmp_path / "live" / "r1" / ".ready").touch()
+    (tmp_path / "nfs").mkdir()
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert rows[0]["action"] == "failed" and "rsync" in str(rows[0]["why"])
+    assert code == 1
+
+
+def test_backup_all_fails_when_the_hosts_sandbox_is_not_under_its_root(
+    tmp_path: Path, host: list[_Host]
+):
+    """The script looking in another root than the host uses: every sandbox
+    would read as not ready, nothing would be written, and exit 0 would let the
+    pipeline restart the host."""
+    (tmp_path / "live").mkdir()
+    (tmp_path / "nfs").mkdir()
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert rows[0]["action"] == "failed" and "root" in str(rows[0]["why"])
+    assert code == 1
+
+
+@pytest.mark.parametrize("raw", [b"[]", b'{"sandboxes": {}}'])
+def test_backup_all_given_an_answer_it_cannot_read_fails(
+    tmp_path: Path, host: list[_Host], raw: bytes
+):
+    host.append(_Host([], raw=raw))
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+    assert len(rows) == 1 and "error" in rows[0], rows
+    assert code == 1
+
+
+def test_backup_all_with_no_archive_configured_fails(tmp_path: Path, host: list[_Host]):
+    host.append(_Host([]))
+    env = _backup_env(tmp_path, host[0])
+    del env["SANDBOX_HOST_NFS_ROOT"]
+    rows, code = _backup(env)
+    assert len(rows) == 1 and "SANDBOX_HOST_NFS_ROOT" in str(rows[0]["error"])
+    assert code == 1

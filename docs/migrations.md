@@ -3889,11 +3889,18 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
   NFS 用量會隨之下降。
 
 **k8s · CI 側**（`rollout 順序`）：
-- **先滾 app、等它換完，再滾 sandbox-host。**
+- **先滾 app、等它換完，把每個 sandbox 寫回一次，再滾 sandbox-host。**
   ```bash
   kubectl rollout restart deploy/<app> -n <ns> && kubectl rollout status deploy/<app> -n <ns>
-  kubectl rollout restart deploy/<sandbox-host> -n <ns>
+  PODS=$(kubectl get pods -n <ns> -l app=sandbox-host -o name)
+  for p in $PODS; do
+    kubectl exec -i -n <ns> $p -- env HOST_TOKEN=<token> python - < backup_all.py || FAILED=1
+  done
+  [ -n "$PODS" ] && [ -z "$FAILED" ] && kubectl rollout restart deploy/<sandbox-host> -n <ns>
   ```
+  中間那一段（`backup_all.py`）是這次新增、之後每次 rollout host 都該跑的步驟：host 關機時不
+  寫回，沒有 API pod 握著的 sandbox 只有這一步會寫到。它失敗時不重啟 host，怎麼處理見
+  deployment.md 同一段。**漏做的症狀**：host 重啟後，這些 sandbox 最後一次寫回之後的改動不見。
   **為什麼**：host 關機時不寫回，要讓舊 API pod 的 `close_all` 先寫進還活著的 host（見
   [deployment.md §11](deployment.md)「rollout 會不會掉 sandbox 的檔案」，那裡也有重啟 host 前的
   檢查腳本）；而且新 host 會寫 `<item>.persisted`，舊 app 刪除 item 時不認得它。
@@ -3933,7 +3940,7 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
   WARNING `the sync failed and succeeded without the cache`——出現這行代表那個 item 的 uv 快取壞了；
   兩次都失敗時，錯誤訊息會同時列出兩次的原因。**會被誤會成的症狀**：環境準備失敗時，工具卡上
   uv 的輸出出現兩遍、失敗也比以前慢（多跑了一次不讀快取的 sync）——那是重試，不是重複執行。
-- 檢查腳本在 `sandbox-host/scripts/`（`check_live.py`、`check_packs.py`、`summarize.py`），
+- 腳本在 `sandbox-host/scripts/`（`backup_all.py`、`check_live.py`、`check_packs.py`、`summarize.py`），
   用法見 deployment.md 同一段。
 
 ---

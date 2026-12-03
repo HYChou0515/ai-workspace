@@ -632,3 +632,53 @@ def test_a_retry_with_no_sandbox_home_still_stays_out_of_the_workspace(tmp_path)
     import os
 
     assert not os.path.exists(cache), "a private dir, removed afterwards"
+
+
+def _retry_with(tmp_path, env_extra: dict[str, str], *, fake_mktemp: str | None = None):
+    """The retry line under a real `sh`, with a `uv` that records `$PATH`."""
+    import os
+    import subprocess
+
+    from workspace_app.agent.python_env import _SYNC_RETRY
+
+    ws, out, bindir = tmp_path / "ws", tmp_path / "out", tmp_path / "bin"
+    for d in (ws, out, bindir):
+        d.mkdir(exist_ok=True)
+    (bindir / "uv").write_text('#!/bin/sh\nprintf %s "$PATH" > "$OUT/path"\n')
+    (bindir / "uv").chmod(0o755)
+    if fake_mktemp is not None:
+        (bindir / "mktemp").write_text(fake_mktemp)
+        (bindir / "mktemp").chmod(0o755)
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "OUT": str(out), "TMPDIR": str(ws)}
+    env.update(env_extra)
+    done = subprocess.run(list(_SYNC_RETRY), cwd=ws, env=env, capture_output=True, text=True)
+    return done, out
+
+
+def test_the_retry_does_not_see_the_python_shim_either(tmp_path) -> None:
+    """The first sync strips the shim dir from PATH so uv builds the venv on the
+    real interpreter, not on the shim that routes INTO that venv (#350). The
+    retry is its own shell line, so it has to do the same itself."""
+    import os
+
+    jail = tmp_path / "jailbin"
+    jail.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    path = f"{jail}:{tmp_path / 'bin'}:{os.environ['PATH']}"
+
+    done, out = _retry_with(
+        tmp_path, {"SANDBOX_JAILBIN": str(jail), "SANDBOX_HOME": str(home), "PATH": path}
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert str(jail) not in (out / "path").read_text().split(":")
+
+
+def test_a_retry_that_cannot_make_its_cache_dir_does_not_run_uv_on_nothing(tmp_path) -> None:
+    """No home and no temp dir to be had: an empty `--cache-dir ""` would send
+    uv somewhere of its own choosing — the workspace again, for all we know."""
+    done, out = _retry_with(tmp_path, {}, fake_mktemp="#!/bin/sh\nexit 1\n")
+
+    assert done.returncode == 1
+    assert not (out / "path").exists(), "uv was not run"

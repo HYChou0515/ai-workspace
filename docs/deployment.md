@@ -605,21 +605,29 @@ RCA 的 system prompt 是純 markdown，存在
      `SandboxNotFound` 就跳過——API log 只留一行 `sandbox-http: POST /persist transport error`，
      沒寫回的檔案不會有其他紀錄。
   2. **重啟 host 前，把每個活著的 sandbox 寫回一次（含刪除）。** 第 1 步只寫回了有 API pod
-     握著的 sandbox；這一步補上其餘的，並把「最後一次寫回到 host 被重啟」的間隔縮到幾十秒。
+     握著的 sandbox；這一步補上其餘的，並讓最後一次寫回緊貼在 host 重啟之前——兩者之間的間隔就是
+     這個迴圈跑完的時間（逐台、逐個 sandbox，沒有變動時只是比對，量過才知道實際多久）。
      CI 裡緊接在第 1 步之後、host rollout 之前跑：
      ```bash
      PODS=$(kubectl get pods -n <ns> -l app=sandbox-host -o name)   # label 以你們的 manifest 為準
      for p in $PODS; do
        kubectl exec -i -n <ns> $p -- env HOST_TOKEN=<token> python - < backup_all.py || FAILED=1
      done
-     [ -z "$FAILED" ] && kubectl rollout restart -n <ns> deploy/sandbox-host
+     [ -n "$PODS" ] && [ -z "$FAILED" ] && kubectl rollout restart -n <ns> deploy/sandbox-host
      ```
+     （`$PODS` 是空的——label 寫錯、`kubectl get` 失敗——時迴圈一次都不跑，所以也不重啟。）
      `backup_all.py` 對每個 sandbox 要求和 turn 結束時相同的寫回，每個 sandbox 印一行結果。
-     結束碼是 1 時**不要重啟 host**：有寫回失敗，或有它不敢寫的 sandbox——同一個 item 在這台 pod
-     上有兩份（`duplicate`），或存檔裡的檔案比它新（`archive_newer`，它是舊的那一份）。寫了舊的
-     那一份會用舊檔蓋掉存檔、並刪掉存檔裡新的檔案，所以交給人看：通常是把舊的那一份刪掉
-     （`DELETE /sandboxes/<rid>`）再重跑。沒有 item 的（`no_item`）和還在還原的（`not_ready`）
-     只會被略過，不擋重啟。
+     結束碼是 1 時**不要重啟 host**：有寫回失敗，或有它不敢寫的 sandbox——
+     - `duplicate`：同一個 item 在這台 pod 上有兩份，其中一份是舊的，腳本分不出是哪一份。
+     - `other_writer`：存檔的 `<item>.persisted` 記著最後寫入的是**別的** sandbox，這一份是舊的。
+     - `archive_newer`：沒有 `.persisted` 可看時（host 還不會寫它）的替代判斷——存檔裡有檔案
+       比它新。這只是跡象：把舊檔解壓縮或 `cp -p` 蓋過新檔也會長這樣。
+
+     寫了舊的那一份會用舊檔蓋掉存檔、並刪掉存檔裡新的檔案，所以交給人看。確定是舊的那一份
+     （這個 item 另有一個 sandbox 在用）才刪掉它（`DELETE /sandboxes/<rid>`，**不寫回**）再重跑；
+     如果它是這個 item 唯一的 sandbox，刪掉就是丟掉它還沒寫回的東西，先用下一步的
+     `check_live.py` 看差在哪些檔案。沒有 item 的（`no_item`）和還在還原的（`not_ready`）只會被
+     略過，不擋重啟。
   3. **想看細節時，確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
      腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
      只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：

@@ -989,3 +989,78 @@ async def test_exec_hands_caches_over_before_it_builds_the_command(tmp_path) -> 
         await sandbox.exec(handle, ["true"])
 
     assert order == ["before", "argv"]
+
+
+async def test_a_handover_that_fails_costs_that_cache_not_the_exec(tmp_path, caplog) -> None:
+    """One cache that cannot be handed over is said and skipped: the other is
+    still tried, and nothing is raised into `exec` — `_own_cache` then refuses
+    the one that failed and the command runs without it."""
+    uid = os.getuid() + 1
+    sandbox, _chowns = _handover_sandbox(tmp_path, uid)
+    handle = await sandbox.create(SandboxSpec(), item_id="item-a")
+    tried: list[str] = []
+
+    def failing(cache: Path, owner: int) -> None:
+        tried.append(cache.parent.name)
+        if cache.parent.name == ".uv-cache":
+            raise PermissionError(cache)
+
+    sandbox._hand_over_if_anothers = failing
+
+    with caplog.at_level("WARNING"):
+        await sandbox._before_exec(handle)
+
+    assert tried == [".uv-cache", ".pnpm-store"]
+    (line,) = [r.getMessage() for r in caplog.records if "cannot hand the cache" in r.getMessage()]
+    assert ".uv-cache" in line
+
+
+async def test_the_step_before_exec_leaves_an_unknown_sandbox_to_exec(tmp_path) -> None:
+    """Saying "no such sandbox" is `_exec_argv`'s; this step must not raise a
+    KeyError in front of it."""
+    sandbox, chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+
+    await sandbox._before_exec(SandboxHandle(id="never-created"))
+
+    assert chowns == []
+
+
+async def test_two_handovers_of_one_cache_do_not_run_at_once(tmp_path) -> None:
+    """Off the loop, two hand-overs of ONE cache can overlap — two sandboxes of
+    an item, or a walk still running for a sandbox that was just killed. Each
+    chowns to its own uid, and whichever finishes last leaves the first level
+    its own over deeper entries that are the other's: exactly what the
+    first-level check cannot see (review round 4: 38 of 40 concurrent trials
+    ended mixed, 0 of 40 serial). So one at a time per cache, as it was when
+    the loop itself serialized them."""
+    import threading
+
+    sandbox, _chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+    cache = tmp_path / "sb" / ".uv-cache" / "item-a"
+    (cache / "d").mkdir(parents=True)
+    (cache / "d" / "x").write_text("x")
+    first_inside, release = threading.Event(), threading.Event()
+    seen: list[int] = []
+
+    def runner(path: Path, owner: int) -> None:
+        seen.append(owner)
+        if owner == 1:
+            first_inside.set()
+            assert release.wait(5)
+
+    sandbox._chown_runner = runner
+    one = threading.Thread(target=sandbox._hand_over_if_anothers, args=(cache, 1))
+    two = threading.Thread(target=sandbox._hand_over_if_anothers, args=(cache, 2))
+    one.start()
+    assert first_inside.wait(5)
+    two.start()
+    two.join(0.3)  # long enough for an unserialized walk to have run
+
+    overlapped = 2 in seen
+    release.set()
+    one.join(5)
+    two.join(5)
+
+    assert not overlapped, "the second walk ran while the first was inside the cache"
+    assert seen == sorted(seen), f"and afterwards it runs whole: {seen}"
+    assert 2 in seen

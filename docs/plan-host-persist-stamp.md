@@ -284,14 +284,30 @@ P10 在改正後的文字上重量：對照組 2/8、有說明 5/8（見 Phases 
   `--no-cache` 在 workspace 留下約 20 MB 的 `.tmpXXXX`；改用外面的 `--cache-dir` 之後 workspace 裡
   沒有下載檔。兩種都會留一個很小的 `uv-….lock`，那是 uv 平常就有的行為。
 - 快取交接在 `_exec_argv`（同步）裡走整棵樹、卡住 host 的 event loop；host 的 uid pool 先發最近
-  釋放的 uid，重開時換 uid 是常態（本機量測：2 萬項約 0.4 秒、37 萬項約 2.5 秒）。**修法**：`exec`
+  釋放的 uid，重開時換 uid 是常態（review 第 3 輪在本機量的：2 萬項約 0.4 秒、37 萬項約 2.5 秒；V4 那次量的是 37 萬項約 1.5 秒，不同的機器和量法）。**修法**：`exec`
   在組指令前 `await _before_exec(handle)`，交接在那裡用 `asyncio.to_thread` 跑；`_exec_argv` 裡的
   `_own_cache` 不再走整棵，遇到仍是別的 uid 的快取就拒絕，走既有的降級（這個 sandbox 用自己的
   快取、重新下載）。兩份都改。
 
 **同一天另外加的**：`sandbox-host/scripts/backup_all.py`（user 2026-12-03）——CI 在重啟 API 之後、
-重啟 host 之前，對每台 host pod 的每個 sandbox 要求一次含刪除的寫回；同一個 item 有兩份、或存檔
-比它新的不寫並讓 CI 失敗。步驟寫在 `docs/deployment.md`。
+重啟 host 之前，對每台 host pod 的每個 sandbox 要求一次含刪除的寫回；同一個 item 有兩份、存檔的
+最後寫入者是別的 sandbox、或（沒有 stamp 時）存檔比它新的不寫並讓 CI 失敗。步驟寫在 `docs/deployment.md`。
+
+**review 第 4 輪（`da727207`，只看第 3 輪之後的新程式：上面兩個修法和 `backup_all.py`）的發現與修正**：
+- 交接搬到背景執行緒之後，同一個快取可能同時被兩個交接走（同一個 item 的兩個 sandbox；或剛被殺掉
+  的 sandbox 的交接還沒跑完）：各自轉給自己的 uid，最後跑完的那個讓第一層是自己的、深層是別人的，
+  而檢查只看第一層。每個快取一把鎖（`threading.Lock`，由執行緒持有，exec 被取消也不會提早放開），
+  檢查在鎖裡面做——恢復成搬出主迴圈之前「一次一個」的行為。兩份都有。
+- `backup_all.py`：存檔只是**多了**別的 sandbox 寫的新檔（沒有同名檔案比較新）時，舊的那一份
+  認不出來，寫回會把那些新檔刪掉。有 `<item>.persisted` 時改由它決定（最後寫入者不是自己就不寫，
+  `other_writer`）；沒有時才用檔案時間比（`archive_newer`）。另外：C 語系下非 ASCII 檔名的比對
+  失效（rsync 改輸出原始位元組）；host 列出的 sandbox 在腳本看的根目錄底下不存在時算失敗。
+- 沒有被測試釘住的幾行補上測試並逐一突變：重試那一行的 PATH 前綴和 `mktemp` 失敗、`_before_exec`
+  的錯誤分支（兩份）、`backup_all.py` 的「比對失敗就不寫」「沒有存檔設定」「回應形狀不對」。前兩個
+  commit 訊息裡「每個守衛都用突變驗過」寫得比當時做的多，這一輪才補齊。
+- `docs/migrations.md` 的 CI 步驟補上 `backup_all.py`。
+- 沒有發現行為退化；CI 會跑的測試沒有變紅。
+
 
 **CI**：每次推送觸發的 CI 都依「review 先、CI 後」取消了，最終 sha 上還沒跑。
 

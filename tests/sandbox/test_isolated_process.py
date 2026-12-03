@@ -714,9 +714,10 @@ async def _env_after_handover(sandbox, handle) -> dict[str, str]:
 
 async def test_the_handover_runs_off_the_event_loop(tmp_path) -> None:
     """It walks the item's whole cache. Inside `_exec_argv` that walk ran ON the
-    loop, so every sandbox on the pod stood still for it — and with a pooled,
-    last-freed-first uid a reopen usually draws another uid, so it was the
-    common case, not the rare one (review round 3: 0.4 s for 20k entries)."""
+    loop, so every turn on the pod stood still for it (review round 3: 0.4 s
+    for 20k entries). Rare here — this backend's uid is a function of the
+    item, so it takes a `uid_base` / `uid_range` change — and kept in step
+    with the host twin, where a pooled uid makes it the common case."""
     import threading
 
     uid = os.getuid() + 1
@@ -780,3 +781,76 @@ async def test_exec_hands_caches_over_before_it_builds_the_command(tmp_path) -> 
         await sandbox.exec(handle, ["true"])
 
     assert order == ["before", "argv"]
+
+
+async def test_a_handover_that_fails_costs_the_cache_not_the_exec(tmp_path, caplog) -> None:
+    """A cache that cannot be handed over is said, and nothing is raised into
+    `exec` — `_own_cache` then refuses it and the command runs without."""
+    sb, _chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+
+    def failing(cache: Path, owner: int) -> None:
+        raise PermissionError(cache)
+
+    sb._hand_over_if_anothers = failing
+
+    with caplog.at_level("WARNING"):
+        await sb._before_exec(h)
+
+    assert any("cannot hand the uv cache" in r.getMessage() for r in caplog.records)
+
+
+async def test_two_handovers_of_one_cache_do_not_run_at_once(tmp_path) -> None:
+    """Off the loop, two hand-overs of ONE cache can overlap — two sandboxes of
+    an item, or a walk still running for a sandbox that was just killed. Each
+    chowns to its own uid, and whichever finishes last leaves the first level
+    its own over deeper entries that are the other's: exactly what the
+    first-level check cannot see (review round 4: 38 of 40 concurrent trials
+    ended mixed, 0 of 40 serial). So one at a time per cache, as it was when
+    the loop itself serialized them."""
+    import threading
+
+    sb, _chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+    cache = tmp_path / "sb" / ".uv-cache" / "item-a"
+    (cache / "d").mkdir(parents=True)
+    (cache / "d" / "x").write_text("x")
+    first_inside, release = threading.Event(), threading.Event()
+    seen: list[int] = []
+
+    def runner(path: Path, owner: int) -> None:
+        seen.append(owner)
+        if owner == 1:
+            first_inside.set()
+            assert release.wait(5)
+
+    sb._chown_runner = runner
+    one = threading.Thread(target=sb._hand_over_if_anothers, args=(cache, 1))
+    two = threading.Thread(target=sb._hand_over_if_anothers, args=(cache, 2))
+    one.start()
+    assert first_inside.wait(5)
+    two.start()
+    two.join(0.3)  # long enough for an unserialized walk to have run
+
+    overlapped = 2 in seen
+    release.set()
+    one.join(5)
+    two.join(5)
+
+    assert not overlapped, "the second walk ran while the first was inside the cache"
+    assert seen == sorted(seen), f"and afterwards it runs whole: {seen}"
+    assert 2 in seen
+
+
+async def test_the_step_before_exec_leaves_an_unusable_id_to_exec(tmp_path, caplog) -> None:
+    """An id that is not a usable cache name is refused with a ValueError by
+    `_cache_key`; `_exec_argv` already degrades on that, so this step must not
+    turn it into an exception in front of it."""
+    from workspace_app.sandbox.protocol import SandboxHandle
+
+    sb, chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+
+    with caplog.at_level("WARNING"):
+        await sb._before_exec(SandboxHandle(id="../escape"))
+
+    assert chowns == []
+    assert any("cannot hand the uv cache" in r.getMessage() for r in caplog.records)
