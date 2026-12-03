@@ -928,9 +928,9 @@ def test_backup_all_with_no_stamp_writes_when_only_the_archive_has_extra_files(
 def test_backup_all_passes_over_a_sandbox_reaped_since_it_was_listed(
     tmp_path: Path, host: list[_Host]
 ):
-    """The list is read once and the loop can run long: the host's idle reaper
-    takes a sandbox in between — writing it back itself. Not a failure, and no
-    reason to hold the restart; the others are still written."""
+    """The list is read once and the loop can run long: a sandbox is killed in
+    between. Nothing is left to write, so it is passed over — holding the
+    restart for it would hold it forever — and the others are still written."""
     _sandbox_dir(tmp_path, "still-here")
     (tmp_path / "nfs").mkdir()
     host.append(

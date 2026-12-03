@@ -632,7 +632,9 @@ RCA 的 system prompt 是純 markdown，存在
      （這個 item 另有一個 sandbox 在用）才刪掉它（`DELETE /sandboxes/<rid>`，**不寫回**）再重跑；
      如果它是這個 item 唯一的 sandbox，刪掉就是丟掉它還沒寫回的東西，先用下一步的
      `check_live.py` 看差在哪些檔案。沒有 item 的（`no_item`）、還在還原的（`not_ready`）、跑到
-     一半已被回收的（`gone`，回收時 host 自己會寫回）只會被略過，不擋重啟。
+     一半已經不在的（`gone`）只會被略過，不擋重啟。`gone` 的那一個已經沒有東西可以寫：如果是
+     API 回收的，回收前寫回過；如果是 host 自己的閒置回收（`SANDBOX_HOST_IDLE_TTL`），那個不
+     寫回，它最後一次寫回之後的改動就是掉了。
   3. **想看細節時，確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
      腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
      只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：

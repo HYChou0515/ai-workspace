@@ -38,15 +38,20 @@ Also left alone, each said on its own line:
               it anyway, and a half-restored dir must not reach the archive
   duplicate   this pod runs MORE THAN ONE sandbox of the item: one of them is a
               stale copy and nothing here can tell which
-  gone        reaped since the list was read (the reaper writes it back itself)
+  gone        no longer there: killed since the list was read. Nothing is left
+              to write. The API's reaper writes a sandbox back before killing
+              it; the host's own idle reaper does NOT — what that one held
+              since its last write-back is lost, and this cannot recover it
 
 One JSON line per sandbox, then a closing line with the counts. Exit status 1
 when anything failed or a `duplicate` / `other_writer` / `archive_newer` was
 left alone — those need a person before the host is restarted — and 0 otherwise.
 Stdlib only.
 
-"Persisted" means the host answered 204. A host that writes no stamp answers 204
-for a write-back it skipped too; `check_live.py` is what shows the result.
+"Persisted" means the host answered 204, which it also does for a write-back it
+skipped (a sandbox killed between the check here and the request) or made
+additive (an empty working dir over a non-empty archive); `check_live.py` is
+what shows the result.
 """
 
 import collections
@@ -164,7 +169,7 @@ for s in listing:
     why = ""
     extra: dict[str, object] = {}
     if not os.path.isdir(f"{root}/{rid}"):
-        why = "gone"  # reaped since the list was read; the reaper wrote it back
+        why = "gone"  # killed since the list was read: nothing left to write
     elif not item:
         why = "no_item"
     elif not os.path.exists(f"{root}/{rid}/.ready"):
