@@ -960,3 +960,50 @@ def test_backup_alls_copy_of_the_excludes_is_the_hosts():
         and any(isinstance(t, ast.Name) and t.id == "EXCLUDE" for t in node.targets)
     ]
     assert copy == [f"--exclude={name}" for name in ENVIRONMENTS]
+
+
+@pytest.mark.parametrize("kind", ["not-json", "a-directory", "a-list"])
+def test_backup_all_does_not_guess_past_a_stamp_it_cannot_read(
+    tmp_path: Path, host: list[_Host], kind: str
+):
+    """A stamp that is THERE and cannot be read is not "no stamp": that row is
+    the most permissive one, so a read error turned "another sandbox wrote
+    last" into a write-back (final review). Only a stamp that does not exist
+    says a host wrote none."""
+    _sandbox_dir(tmp_path, "r1")
+    (tmp_path / "nfs").mkdir()
+    stamp = tmp_path / "nfs" / "it-1.persisted"
+    if kind == "a-directory":
+        stamp.mkdir()
+    else:
+        stamp.write_text("{oops" if kind == "not-json" else '["the-other"]')
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert rows[0]["action"] == "failed" and "persisted" in str(rows[0]["why"]), rows
+    assert code == 1
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+@pytest.mark.parametrize(("stamp", "why"), [("the-other", "other_writer"), (None, "archive_newer")])
+def test_backup_all_sees_an_archived_file_a_directory_here_would_replace(
+    tmp_path: Path, host: list[_Host], stamp: str | None, why: str
+):
+    """The archive has a FILE where this sandbox has a DIRECTORY of that name.
+    rsync lists the directory as something to send and prints no deletion, so
+    the file the write-back replaces went unseen (final review)."""
+    _file(_sandbox_dir(tmp_path, "r1") / "report" / "part.txt", "x", 1_000)
+    os.utime(tmp_path / "live" / "r1" / "root" / "report", (1_000, 1_000))
+    _file(tmp_path / "nfs" / "it-1" / "report", "precious", 2_000)
+    if stamp:
+        _stamp(tmp_path, "it-1", stamp)
+    host.append(_Host([{"remote_id": "r1", "item_id": "it-1"}]))
+
+    rows, code = _backup(_backup_env(tmp_path, host[0]))
+
+    assert host[0].posts == []
+    assert (rows[0]["action"], rows[0]["why"]) == ("skipped", why), rows
+    assert code == 1

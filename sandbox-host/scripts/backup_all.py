@@ -26,6 +26,10 @@ the two trees themselves:
   (no stamp)       a newer copy                     NOT written: `archive_newer`
   (no stamp)       otherwise                        written
 
+"A file this sandbox lacks" includes one that a DIRECTORY of the same name here
+would replace. A stamp that is there and cannot be read is a failure, not "(no
+stamp)": that row is the permissive one.
+
 Neither refusal is proof this sandbox is the stale one — only that writing it
 could lose something. The stamp names the last WRITER, not the newest copy; and
 without one, a file only the archive has cannot be told from one the user
@@ -59,6 +63,7 @@ import http.client
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -114,26 +119,38 @@ def what_it_would_lose(live: str, arch: str) -> tuple[str, str, str]:
         if op == b"del.":
             only_there = only_there or p.decode(errors="replace")
             continue
-        if p.endswith(b"/"):
-            continue
+        p = p.rstrip(b"/")
         try:
-            theirs = os.lstat(os.fsencode(arch) + b"/" + p).st_mtime
-            mine = os.lstat(os.fsencode(live) + b"/" + p).st_mtime
+            theirs = os.lstat(os.fsencode(arch) + b"/" + p)
+            mine = os.lstat(os.fsencode(live) + b"/" + p)
         except OSError:
             continue  # only on this side: nothing to be newer than
-        if theirs > mine:
+        if stat.S_ISDIR(mine.st_mode):
+            if stat.S_ISDIR(theirs.st_mode):
+                continue  # a directory on both sides: only its own times differ
+            # A FILE there where this sandbox has a directory: rsync prints no
+            # deletion for it, and the write-back replaces it.
+            only_there = only_there or p.decode(errors="replace")
+        if theirs.st_mtime > mine.st_mtime:
             newer = newer or p.decode(errors="replace")
     return newer, only_there, ""
 
 
 def last_writer(item: str) -> str | None:
     """The sandbox the archive's stamp names as its last successful writer;
-    None when there is no stamp to read (a host that writes none)."""
+    None when there is NO stamp (a host that writes none, or an item not written
+    back since the upgrade) or the stamp names nobody.
+
+    A stamp that is there and cannot be read raises: "no stamp" is the most
+    permissive row of the table, and a read error must not land a sandbox in it."""
     try:
         with open(f"{nfs}/{item}.persisted") as f:
-            rid = json.load(f).get("rid")
-    except (OSError, ValueError, AttributeError):
+            stamp = json.load(f)
+    except FileNotFoundError:
         return None
+    if not isinstance(stamp, dict):
+        raise ValueError(f"a {type(stamp).__name__}, not an object")
+    rid = stamp.get("rid")
     return rid if isinstance(rid, str) and rid else None
 
 
@@ -176,21 +193,30 @@ for s in listing:
         why = "not_ready"
     elif per_item[item] > 1:
         why = "duplicate"
-    elif (writer := last_writer(item)) != rid:
-        # Not the stamped last writer (or no stamp): the trees decide. The
-        # stamped writer itself is not compared — what the archive has extra,
-        # it deleted since.
-        newer, only_there, error = what_it_would_lose(f"{root}/{rid}/root", f"{nfs}/{item}")
-        if error:
+    else:
+        try:
+            writer = last_writer(item)
+        except (OSError, ValueError) as e:
             counts["failed"] += 1
-            say(rid=rid, item=item, action="failed", why=error)
+            unread = f"cannot read {item}.persisted: {type(e).__name__}: {e}"
+            say(rid=rid, item=item, action="failed", why=unread)
             continue
-        if writer is not None and (newer or only_there):
-            why = "other_writer"
-            extra = {"last_writer": writer, "file": newer or only_there}
-        elif writer is None and newer:
-            why = "archive_newer"
-            extra = {"file": newer}
+        if writer != rid:
+            # Not the stamped last writer (or no stamp): the trees decide. The
+            # stamped writer itself is not compared — what the archive has
+            # extra, it deleted since.
+            live, arch = f"{root}/{rid}/root", f"{nfs}/{item}"
+            newer, only_there, error = what_it_would_lose(live, arch)
+            if error:
+                counts["failed"] += 1
+                say(rid=rid, item=item, action="failed", why=error)
+                continue
+            if writer is not None and (newer or only_there):
+                why = "other_writer"
+                extra = {"last_writer": writer, "file": newer or only_there}
+            elif writer is None and newer:
+                why = "archive_newer"
+                extra = {"file": newer}
     if why:
         counts["skipped"] += 1
         blocked = blocked or why in ("duplicate", "other_writer", "archive_newer")
