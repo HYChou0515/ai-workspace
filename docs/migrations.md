@@ -3859,7 +3859,7 @@ rollout 時正在跑的清除會在 `terminationGracePeriodSeconds`（120 秒）
   資料都還在，按收起條上的按鈕就會畫出來。
 - 打開一個超過 2100 列的對話，看到收起條，按「↑ 再顯示更早的 1000 則」後剛才看的那則留在原位，就是新版（1101 到 2100 列的對話只會看到一個「顯示其餘 N 則」）。
 
-### 2026-12-02 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、每個新 sandbox 重建 {#pr-1043}
+### 2026-12-07 · 78f3fa53 · #1043 備份看得見；`node_modules`／`.venv` 不再備份、改成重建 {#pr-1043}
 
 大部分只影響 `sandbox.kind: http` + host 管的 NFS 存檔（`SANDBOX_HOST_NFS_ROOT`）：時間戳記、
 WARNING、檢查腳本、環境不進存檔。pnpm store 和快取交接則是每個 `kind: http` 的 host 都有，

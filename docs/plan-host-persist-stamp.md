@@ -232,7 +232,7 @@ Part B 的每個 phase 動手前，先做完上面對應的 V 項。
 
 # 執行狀態（2026-12-02）
 
-PR #1043（branch `feat/host-persist-stamp`）。P1–P11 全部完成。P1–P3 是同一個 commit（在
+PR #1043（branch `feat/host-persist-stamp`，已合併：`78f3fa53`）。P1–P11 全部完成。P1–P3 是同一個 commit（在
 這份計劃成形前寫的），之後每個 phase 一個：
 P1–P3 `7048a24f`、P4 `a1f839e2`、P5 `c5496216`、P6 `5170f573`、P7 `cc610c8b`、P8 `14b4ab71`、
 P9 `035a3d05`、P11 `69084e42`、P10 `0aa19161`；review 修正 `69607c44`（第 1 輪）、`e8907e95`（第 2 輪）、`bf9cc6e2`（第 3 輪）、P10 重量 `9f524a51`。V1–V6 的結果見上方「實測結果」；
@@ -317,6 +317,6 @@ P10 在改正後的文字上重量：對照組 2/8、有說明 5/8（見 Phases 
 - 沒有發現行為退化；CI 會跑的測試沒有變紅。
 
 
-**CI**：每次推送觸發的 CI 都依「review 先、CI 後」取消了，最終 sha 上還沒跑。
+**CI 與合併**：review 期間每次推送觸發的 CI 都依「review 先、CI 後」取消；最終 sha `6fa5fca6` 上跑完全綠（run 47062575781，12 個 job）。2026-12-07 以 merge commit `78f3fa53` 合併進 master。
 
 **不在這份計劃、但這次查到的**：範例 manifest 的 host `preStop` 用 `curl … /drain`，但 host image（`python3.12-bookworm-slim`，apt 沒裝 curl）沒有 curl，user 線上也看到「curl not found」——preStop 的 drain 一直沒跑（SIGTERM 那條路仍會 drain）。零星退回 7 天前的**根因仍未證實**，Part A 只讓下次發生時看得到。
