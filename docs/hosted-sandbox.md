@@ -156,6 +156,16 @@ rebuild;記住「還活著」會把復原路徑變成一個持續 500 的錯誤�
 **對帳**,`rsync --delete`);背景 sweep 是 `delete=false`(**純追加**的耐久 checkpoint)。
 把 sweep 也設成對帳,會在 agent 正在寫的中途刪掉它剛建又還沒同步的檔。
 
+**環境不進 archive([plan-host-persist-stamp](plan-host-persist-stamp.md) P8)。** 任何深度、
+名字是 `node_modules` 或 `.venv` 的東西(檔案或目錄),`persist`、`restore` 的 rsync,以及回收時
+打包檔的建立和解開都排除;對帳另加 `--delete-excluded`,所以舊 archive 裡已有的那份在下一次對帳時
+清掉,部署前打的舊打包檔解開時也不會帶回來。環境在每個新 sandbox 依 lock 檔重建:uv 快取與
+pnpm store 都依 item 放在 `SANDBOX_HOST_ROOT` 底下(`.uv-cache/<item>`、`.pnpm-store/<item>`,
+和各 sandbox 的 `<rid>/` 並列),exec 時交給當下的 uid,清理用同一個上限、各自計算。
+原因:還原回來的 pnpm `node_modules` 記著上一個 sandbox 的 store 絕對路徑——這裡的 HOME 是
+`<rid>/.home`,每個 sandbox 都不同——pnpm 會拒絕繼續。(`kind: local` 的 sandbox 目錄就是 item
+的,HOME 本來就固定,所以 app 端不改 pnpm 的 store。)
+
 ---
 
 ## 4. 一次 `exec` 走完的路徑

@@ -596,6 +596,76 @@ RCA 的 system prompt 是純 markdown，存在
   另外 P1 搬進 thread 的 VLM 呼叫在 cancel 時**不會被中斷**（thread 不可取消），但也不會拖慢
   退出：uvicorn 收攤完重新 raise SIGTERM、handler 已還原成預設，process 當場死（所以是 143），
   thread 跟著沒了；turn 本身已經交接出去。
+- **rollout 會不會掉 sandbox 的檔案（`kind: http` + `SANDBOX_HOST_NFS_ROOT`，plan-host-persist-stamp）**：
+  sandbox 的 live 檔案在 **sandbox-host pod 自己的磁碟**（`$SANDBOX_HOST_ROOT/<rid>/root`），
+  NFS 上的是存檔。host 收到 SIGTERM **不會自己寫回**：寫回全由 API 驅動——每 5 秒 checkpoint
+  （只加不刪）、turn 結束對齊、API 關機時的 `close_all`（上一條第 5 步）。所以：
+  1. **先 rollout API，`kubectl rollout status` 等它換完，再 rollout sandbox-host。** 舊 API pod 的
+     `close_all` 要寫進還活著的 host；兩邊同時重啟時，host 先走的那些 sandbox，`close_all` 拿到
+     `SandboxNotFound` 就跳過——API log 只留一行 `sandbox-http: POST /persist transport error`，
+     沒寫回的檔案不會有其他紀錄。
+  2. **重啟 host 前，把每個活著的 sandbox 寫回一次（含刪除）。** 第 1 步只寫回了有 API pod
+     握著的 sandbox；這一步補上其餘的，並讓最後一次寫回緊貼在 host 重啟之前——兩者之間的間隔就是
+     這個迴圈跑完的時間（逐台、逐個 sandbox，沒有變動時只是比對，量過才知道實際多久）。
+     CI 裡緊接在第 1 步之後、host rollout 之前跑：
+     ```bash
+     PODS=$(kubectl get pods -n <ns> -l app=sandbox-host -o name)   # label 以你們的 manifest 為準
+     for p in $PODS; do
+       kubectl exec -i -n <ns> $p -- env HOST_TOKEN=<token> python - < backup_all.py || FAILED=1
+     done
+     [ -n "$PODS" ] && [ -z "$FAILED" ] && kubectl rollout restart -n <ns> deploy/sandbox-host
+     ```
+     （`$PODS` 是空的——label 寫錯、`kubectl get` 失敗——時迴圈一次都不跑，所以也不重啟。）
+     `backup_all.py` 對每個 sandbox 要求和 turn 結束時相同的寫回，每個 sandbox 印一行結果。
+     結束碼是 1 時**不要重啟 host**：有寫回失敗，或有它不敢寫的 sandbox——
+     - `duplicate`：同一個 item 在這台 pod 上有兩份，其中一份是舊的，腳本分不出是哪一份。
+     - `other_writer`：存檔的 `<item>.persisted` 記著最後寫入的是**別的** sandbox，而且存檔裡有
+       這一份沒有的檔案、或比它新的檔案——寫回去會把那些弄掉。（最後寫入的是別人、但存檔裡
+       沒有這種檔案時照寫：剛從存檔還原、還沒寫回過的 sandbox 就是這樣。）
+     - `archive_newer`：這個 item 沒有 `.persisted` 可看時（#1043 之前的 host 不寫；升級後還沒
+       寫回過的 item 也沒有）的替代判斷——存檔裡有檔案比它新。
+
+     這兩種都只表示「寫回去可能弄掉東西」，不是「這一份一定是舊的」：`.persisted` 記的是最後
+     寫入者，不是哪一份比較新；把舊檔解壓縮或 `cp -p` 蓋過新檔也會讓存檔看起來比較新。
+
+     寫了舊的那一份會用舊檔蓋掉存檔、並刪掉存檔裡新的檔案，所以交給人看。確定是舊的那一份
+     （這個 item 另有一個 sandbox 在用）才刪掉它（`DELETE /sandboxes/<rid>`，**不寫回**）再重跑；
+     如果它是這個 item 唯一的 sandbox，刪掉就是丟掉它還沒寫回的東西，先用下一步的
+     `check_live.py` 看差在哪些檔案。沒有 item 的（`no_item`）、還在還原的（`not_ready`）、跑到
+     一半已經不在的（`gone`）只會被略過，不擋重啟。`gone` 的那一個已經沒有東西可以寫：如果是
+     API 回收的，回收前寫回過；如果是 host 自己的閒置回收（`SANDBOX_HOST_IDLE_TTL`），那個不
+     寫回，它最後一次寫回之後的改動就是掉了。
+  3. **想看細節時，確認每個活著的 sandbox 都寫回了。** 寫回成功不留 log，所以用比對檔案的方式查。
+     腳本在 [`sandbox-host/scripts/`](https://github.com/HYChou0515/ai-workspace/tree/master/sandbox-host/scripts)，
+     只讀、只用標準函式庫，從 stdin 餵進 host pod 的 `python`：
+     ```bash
+     PODS=$(kubectl get pods -n <ns> -l app=sandbox-host -o name)   # label 以你們的 manifest 為準
+     for p in $PODS; do
+       kubectl exec -i -n <ns> $p -- env HOST_TOKEN=<token> python - < check_live.py
+     done > live.jsonl
+     python3 summarize.py live.jsonl                                  # 在自己的電腦上跑
+     kubectl exec -i -n <ns> <任一台 host pod> -- python - < check_packs.py
+     ```
+     `HOST_TOKEN` 會以 `x-sandbox-host-token` header 送出。這個 repo 的 host 不檢查任何 header，
+     需要它的是在 host 前面另外加了驗證的部署；不需要就不設，設了也無害。腳本連自己的
+     `localhost:8000` 時刻意略過 pod 的 `http_proxy`。沒設 `SANDBOX_HOST_ROOT` 時，腳本和 host 一樣
+     使用 `<tempdir>/sandbox-host`。
+     **乾淨**的意思：「pods that finished the check」列出的 pod 數等於 `$PODS` 的數量（`kubectl exec`
+     根本沒跑起來的 pod 什麼都不會印，只能從這裡少一台看出來）；其他每一段都是空的，包括「pods that
+     could not be checked」（查不到的 pod 不算沒問題）和「the comparison itself failed」（比對失敗不算
+     沒有差異）；`check_packs.py` 最後一行 `pack_older_than_tree` 是 0。
+     哪一段有東西就先別重啟 host，各段的意思見腳本開頭的說明。
+  4. NFS 上每個 item 旁邊有 `<item>.persisted`：最後一次**成功**寫回的時間、寫入的 sandbox（rid）、
+     host pod。`check_live.py` 會讀它（`persisted_age_s`、`last_writer_is_self`）。寫回失敗時它不變；
+     `.gen` 的修改時間則是最後一次**開始**寫回。
+  5. host 回 204、卻沒有照要求寫回的三種情況，現在各記一行 WARNING
+     （`kubectl logs -n <ns> -l app=sandbox-host --since=1h | grep -E 'skipped: |reconcile of item'`）：
+     `skipped: sandbox not ready`、`skipped: no item for this sandbox`（這兩種完全沒寫），以及
+     `reconcile of item … refused`（工作目錄是空的、存檔不是：只做了只加不刪的複製，刪除沒有套用到存檔）。
+  6. **`node_modules`、`.venv` 不在存檔裡**，新 sandbox 依 lock 檔重建（plan-host-persist-stamp
+     Part B；`.venv` 在環境啟動時由 `uv sync` 建，`node_modules` 在有人執行 `pnpm install`、例如 WUI
+     重新建置時才裝回來）。所以 host 重啟不會讓它們「退回舊版」，只會讓下一次用到時多花一次安裝的時間；
+     `check_live.py` 比對時也排除它們，不會因此顯示「還沒備份」。
 - **pod 死了，正在回的 turn 怎麼辦（plan-graceful-shutdown P3/P4，只涵蓋 app 聊天）**：
   問題在 202 時就存好了，但回答它的 turn 是 pod 記憶體裡的 task。現在 **app 聊天**的每次
   send（`ChatSendService`）同時開一列耐久**認領**（`turn-claim`，帶完整 send 配方；**不含**

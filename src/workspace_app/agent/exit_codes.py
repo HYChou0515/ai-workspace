@@ -32,6 +32,9 @@ BLOCKED = 3
 #: Ours, borrowed from GNU `timeout` and honoured by every backend.
 TIMEOUT = 124
 
+#: The shell's "command not found".
+NOT_FOUND = 127
+
 _BY_CODE = {
     RETRYABLE: (
         "The tool reports this as retryable — call it again. When the message "
@@ -51,7 +54,7 @@ _BY_CODE = {
         "The tool never started — its launcher is present but not executable. "
         "The bundle is broken; report it to whoever publishes the tool."
     ),
-    127: (
+    NOT_FOUND: (
         "The tool never started — its launcher was not found. The bundle is "
         "missing or was not mounted; report it to whoever publishes the tool."
     ),

@@ -549,3 +549,308 @@ async def test_a_dead_sandbox_does_not_de_own_this_backends_cache(isolated) -> N
     assert released == [], (
         f"nothing to hand back to: this backend's uid is a pure function of the item: {released}"
     )
+
+
+def _handover_sandbox(tmp_path, uid: int):
+    """A sandbox whose derived uid is ``uid`` (uid_range=1), recording every
+    per-entry chown. `_own_privately` and `_provision` are raw `os.chown`s that
+    only work non-root for the caller's own uid, so they are stubbed; the
+    handover under test goes through the `chown_runner` seam."""
+    chowns: list[tuple[Path, int]] = []
+    sb = IsolatedProcessSandbox(
+        root_dir=tmp_path / "sb",
+        cgroup_root=tmp_path / "cg",
+        uid_base=uid,
+        uid_range=1,
+        acl_runner=lambda argv: None,
+        chown_runner=lambda p, u: chowns.append((p, u)),
+    )
+    sb._own_privately = lambda path, uid: None  # ty: ignore[invalid-assignment]
+    sb._provision = lambda workspace, uid: None  # ty: ignore[invalid-assignment]
+    return sb, chowns
+
+
+async def test_a_cache_left_by_another_uid_is_handed_over_whole(tmp_path) -> None:
+    """The host twin's P6 fix (docs/plan-host-persist-stamp.md), kept in step.
+    Here the uid is a function of the item, so a cache changes owner only when
+    `uid_base`/`uid_range` change — and then it is the host's bug exactly:
+    owning only the top dir leaves `sdists-v9/.git` the old uid's."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    deep = cache / "sdists-v9" / ".git" / "HEAD"
+    deep.parent.mkdir(parents=True)
+    deep.write_text("ref: refs/heads/main")
+    chowns.clear()
+
+    await _env_after_handover(sb, h)
+
+    assert {(deep, uid), (deep.parent, uid), (deep.parent.parent, uid)} <= set(chowns), chowns
+
+
+async def test_a_cache_already_owned_by_the_uid_is_not_walked(tmp_path) -> None:
+    sb, chowns = _handover_sandbox(tmp_path, os.getuid())
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    chowns.clear()
+
+    await _env_after_handover(sb, h)
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+
+
+async def test_the_handover_never_reaches_through_a_link_out_of_the_cache(tmp_path) -> None:
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    outside = tmp_path / "not-the-cache"
+    (outside / "secret").mkdir(parents=True)
+    (outside / "secret" / "key").write_text("k")
+    (cache / "planted").symlink_to(outside / "secret")
+    chowns.clear()
+
+    await _env_after_handover(sb, h)
+
+    touched = [p for p, _ in chowns]
+    assert cache / "planted" in touched, "the link itself is the cache's"
+    landed = [Path(os.path.realpath(p.parent)) / p.name for p in touched]
+    assert not [p for p in landed if outside in p.parents], touched
+
+
+async def test_a_cache_handed_back_to_the_service_is_not_walked_when_its_contents_fit(
+    tmp_path, monkeypatch
+) -> None:
+    """`_release_cache` gives the TOP of an item's cache back to the service on
+    its last kill, so the top's owner is wrong on EVERY reopen — judged by it,
+    the handover walked the whole tree each time (1.5 s for a 372k-entry cache,
+    on the event loop; review round 1). What says whether the contents fit is
+    the contents: when the first level already belongs to this uid (the pool
+    handed the same one back), only the top is re-owned.
+
+    Non-root, the top cannot really be another owner's, so its `lstat` alone is
+    made to say so; everything under it is real and the caller's."""
+    uid = os.getuid()
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    real_lstat = Path.lstat
+
+    def top_is_the_services(self, *a, **k):
+        st = real_lstat(self, *a, **k)
+        if self == cache:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 0, *st[5:10]))
+        return st
+
+    monkeypatch.setattr(Path, "lstat", top_is_the_services)
+    chowns.clear()
+
+    await _env_after_handover(sb, h)
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+
+
+async def test_the_handover_reaches_the_first_level_last(tmp_path) -> None:
+    """Whether to hand over is read off the cache's FIRST level, so that level
+    must be the last thing changed: a walk cut short — the pod dies, an entry
+    vanishes under it — then leaves the first level the OLD uid's, and the next
+    exec walks again. Top-down, the first level went first, a cut walk looked
+    finished, and the deep entries stayed unusable for good (review round 2)."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9" / ".git" / "objects").mkdir(parents=True)
+    (cache / "sdists-v9" / ".git" / "objects" / "o").write_text("x")
+    (cache / "wheels-v5").mkdir()
+    chowns.clear()
+
+    await _env_after_handover(sb, h)
+
+    walked = [p for p, _ in chowns if cache in p.parents]
+    first_level = [i for i, p in enumerate(walked) if p.parent == cache]
+    deeper = [i for i, p in enumerate(walked) if p.parent != cache]
+    assert first_level and deeper
+    assert max(deeper) < min(first_level), walked
+
+
+async def test_an_entry_that_vanishes_mid_handover_does_not_stop_it(tmp_path) -> None:
+    """A second live sandbox of the item can remove a temp dir while the walk is
+    on it. What vanished needs no owner; the rest still does."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "gone").mkdir()
+    (cache / "kept").write_text("x")
+    seen: list[Path] = []
+
+    def runner(path: Path, owner: int) -> None:
+        if path.name == "gone":
+            raise FileNotFoundError(path)
+        seen.append(path)
+
+    sb._chown_runner = runner
+
+    await sb._before_exec(h)  # must not raise
+
+    assert cache / "gone" not in seen
+    assert cache / "kept" in seen
+
+
+# --- the hand-over runs off the event loop (review round 3) ---
+
+
+async def _env_after_handover(sandbox, handle) -> dict[str, str]:
+    """What an exec does, in its order: caches handed over, then the command built."""
+    await sandbox._before_exec(handle)
+    return sandbox._exec_argv(handle, ["true"])[2]
+
+
+async def test_the_handover_runs_off_the_event_loop(tmp_path) -> None:
+    """It walks the item's whole cache. Inside `_exec_argv` that walk ran ON the
+    loop, so every turn on the pod stood still for it (review round 3: 0.4 s
+    for 20k entries). Rare here — this backend's uid is a function of the
+    item, so it takes a `uid_base` / `uid_range` change — and kept in step
+    with the host twin, where a pooled uid makes it the common case."""
+    import threading
+
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    threads: list[int] = []
+    sb._chown_runner = lambda p, u: threads.append(threading.get_ident())
+
+    await sb._before_exec(h)
+
+    assert threads, "the cache was another uid's, so it is handed over"
+    assert threading.get_ident() not in threads, "and not on the loop's thread"
+
+
+async def test_building_the_command_never_walks_a_cache(tmp_path, caplog) -> None:
+    """`_exec_argv` is synchronous: whatever it does, the loop waits for. A cache
+    that is still another uid's when it gets there is NOT walked — this sandbox
+    falls back to a cache of its own (slower, as for any cache it cannot
+    prepare) and says so."""
+    uid = os.getuid() + 1
+    sb, chowns = _handover_sandbox(tmp_path, uid)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+    cache = Path(sb._exec_argv(h, ["true"])[2]["UV_CACHE_DIR"])
+    (cache / "sdists-v9").mkdir()
+    (cache / "sdists-v9" / "x").write_text("x")
+    chowns.clear()
+
+    with caplog.at_level("WARNING"):
+        env = sb._exec_argv(h, ["true"])[2]
+
+    assert not [p for p, _ in chowns if cache in p.parents], chowns
+    assert Path(env["UV_CACHE_DIR"]) != cache, "it must not be pointed at files it cannot read"
+    assert any("cannot prepare the shared uv cache" in r.getMessage() for r in caplog.records)
+
+
+async def test_exec_hands_caches_over_before_it_builds_the_command(tmp_path) -> None:
+    """The line that applies it: without the step in `exec`, every cache another
+    uid left behind is simply never handed over."""
+    from workspace_app.sandbox.local_process import LocalProcessSandbox
+
+    order: list[str] = []
+
+    class _Stop(Exception):
+        pass
+
+    class _Traced(LocalProcessSandbox):
+        async def _before_exec(self, handle) -> None:
+            order.append("before")
+
+        def _exec_argv(self, handle, cmd):
+            order.append("argv")
+            raise _Stop
+
+    sandbox = _Traced(root_dir=tmp_path / "sb")
+    handle = await sandbox.create(SandboxSpec())
+
+    with pytest.raises(_Stop):
+        await sandbox.exec(handle, ["true"])
+
+    assert order == ["before", "argv"]
+
+
+async def test_a_handover_that_fails_costs_the_cache_not_the_exec(tmp_path, caplog) -> None:
+    """A cache that cannot be handed over is said, and nothing is raised into
+    `exec` — `_own_cache` then refuses it and the command runs without."""
+    sb, _chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+    h = await sb.create(SandboxSpec(), sandbox_id="item-a")
+
+    def failing(cache: Path, owner: int) -> None:
+        raise PermissionError(cache)
+
+    sb._hand_over_if_anothers = failing
+
+    with caplog.at_level("WARNING"):
+        await sb._before_exec(h)
+
+    assert any("cannot hand the uv cache" in r.getMessage() for r in caplog.records)
+
+
+async def test_two_handovers_of_one_cache_do_not_run_at_once(tmp_path) -> None:
+    """Off the loop, two hand-overs of ONE cache can overlap — two sandboxes of
+    an item, or a walk still running for a sandbox that was just killed. Each
+    chowns to its own uid, and whichever finishes last leaves the first level
+    its own over deeper entries that are the other's: exactly what the
+    first-level check cannot see (review round 4: 38 of 40 concurrent trials
+    ended mixed, 0 of 40 serial). So one at a time per cache, as it was when
+    the loop itself serialized them."""
+    import threading
+
+    sb, _chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+    cache = tmp_path / "sb" / ".uv-cache" / "item-a"
+    (cache / "d").mkdir(parents=True)
+    (cache / "d" / "x").write_text("x")
+    first_inside, release = threading.Event(), threading.Event()
+    seen: list[int] = []
+
+    def runner(path: Path, owner: int) -> None:
+        seen.append(owner)
+        if owner == 1:
+            first_inside.set()
+            assert release.wait(5)
+
+    sb._chown_runner = runner
+    one = threading.Thread(target=sb._hand_over_if_anothers, args=(cache, 1))
+    two = threading.Thread(target=sb._hand_over_if_anothers, args=(cache, 2))
+    one.start()
+    assert first_inside.wait(5)
+    two.start()
+    two.join(0.3)  # long enough for an unserialized walk to have run
+
+    overlapped = 2 in seen
+    release.set()
+    one.join(5)
+    two.join(5)
+
+    assert not overlapped, "the second walk ran while the first was inside the cache"
+    assert seen == sorted(seen), f"and afterwards it runs whole: {seen}"
+    assert 2 in seen
+
+
+async def test_the_step_before_exec_leaves_an_unusable_id_to_exec(tmp_path, caplog) -> None:
+    """An id that is not a usable cache name is refused with a ValueError by
+    `_cache_key`; `_exec_argv` already degrades on that, so this step must not
+    turn it into an exception in front of it."""
+    from workspace_app.sandbox.protocol import SandboxHandle
+
+    sb, chowns = _handover_sandbox(tmp_path, os.getuid() + 1)
+
+    with caplog.at_level("WARNING"):
+        await sb._before_exec(SandboxHandle(id="../escape"))
+
+    assert chowns == []
+    assert any("cannot hand the uv cache" in r.getMessage() for r in caplog.records)
