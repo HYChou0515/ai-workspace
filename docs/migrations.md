@@ -3943,51 +3943,66 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
 - 腳本在 `sandbox-host/scripts/`（`backup_all.py`、`check_live.py`、`check_packs.py`、`summarize.py`），
   用法見 deployment.md 同一段。
 
----
-
-
 ### 2026-12-29 · #1045 API 少算、少問：內建工具說明算一次、同時的探活只問一次（都預設關）＋每分鐘一行 `perf-summary` {#pr-1045}
 
 **設定** — 沒有新的 config key。新增三個環境變數（`docs/configuration.md` §13）：
 - `WORKSPACE_PERF_TOOLS_CACHE`、`WORKSPACE_PERF_PROBE_COALESCE`：**預設關**。不設，新版的行為和舊版一模一樣；設成 `1` 才生效。
-  兩個都是「結果相同、只是少算或少問」：前者讓內建工具的說明只算一次，後者讓同一個 item 同一瞬間的
-  「沙盒還在嗎」共用一次詢問（不記住答案，沙盒不見時照樣重建）。
+  前者讓內建工具的說明只算一次（結果相同）；後者讓同一個 item 同一瞬間的「沙盒還在嗎」共用一次詢問——不記住答案，
+  沙盒不見時照樣重建，host 忙（`SandboxBusy`）時每個操作照舊自己再問。
 - `WORKSPACE_PERF_SUMMARY_S`：每個 process 每幾秒印一行 `perf-summary`，預設 `60`；`0` = 不裝。
 
 **資料** — 不用 migrate。
 
-**k8s · CI 側**（兩步，`rollout 後` 才做第二步）：
-1. **全部 pod 換新版，三個環境變數都不加**（`rollout 前` 準備好新 image，照平常 rollout）。
-   **為什麼**：開關預設關，這一步什麼都沒變，只是每個 pod 開始印 `perf-summary`，先拿到一兩天的基準。
-   **沒做的症狀**：直接開金絲雀的話，金絲雀以外的 pod 還是舊版、沒有 `perf-summary`，兩組沒有同一把尺可比。
-2. **開金絲雀**（`rollout 後`，基準至少涵蓋一個尖峰時段）：讓少數 pod 帶
-   `WORKSPACE_PERF_TOOLS_CACHE=1`、`WORKSPACE_PERF_PROBE_COALESCE=1`，其他 pod 不變，總 pod 數不變。
-   用 k8s Deployment 的做法：
-   ```sh
-   kubectl get deploy <api> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'   # 只印 label
-   kubectl get svc    <api> -o jsonpath='{.spec.selector}{"\n"}'
-   ```
-   service 的 label 比 deployment 少時：複製 deployment 成 `<api>-canary`，`replicas` 設少量、selector 與 pod
-   label 拿掉 service 沒有的那一個、換成 `track: canary`，容器 `env:` 加上那兩行，刪掉 `uid` / `resourceVersion` /
-   `creationTimestamp` / `status`；原 deployment 減掉同樣的 replica 數，再 `kubectl apply`。兩邊 label 完全一樣時
-   **先別做**——兩個 Deployment 會認領彼此的 pod（k8s 官方文件不建議 selector 重疊），改用你們部署系統讓一部分 pod
-   帶不同 env 的方式。
+**k8s · CI 側**：
+1. **全部 pod 換成新版 image，三個環境變數都不加**（就是這次的 rollout，照平常做）。
+   **為什麼**：開關預設關，這一步行為不變，只是每個 pod 開始印 `perf-summary`，先拿到基準。
+   **沒做的症狀**：直接開金絲雀的話，其他 pod 還是舊版、沒有 `perf-summary`，兩組沒有同一把尺。
+2. **開金絲雀**（`rollout 後`，基準至少涵蓋一個尖峰時段）：讓少數 pod 帶兩個開關，其他不變，總 pod 數不變。
    **為什麼**：同一段時間、同一批使用者下比較，數字才可信；出問題也只影響少數 pod。
    **沒做的症狀**（直接全部打開）：看不出有沒有變好（每天的量不一樣），出問題時是全部 pod 一起。
+   - 先看兩個 selector（只印 label）：
+     ```sh
+     kubectl get deploy <api> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'
+     kubectl get svc    <api> -o jsonpath='{.spec.selector}{"\n"}'
+     ```
+   - **service 的 label 比 deployment 少**（例如 deployment 多一個 `track: stable`）：
+     ```sh
+     kubectl get deploy <api> -o yaml > canary.yaml
+     # 編輯 canary.yaml：metadata.name 加 -canary；spec.replicas 設少量（例如 5）；
+     # spec.selector.matchLabels 與 spec.template.metadata.labels 把 service 沒有的那個 label 換成 track: canary；
+     # 刪掉 metadata.uid / resourceVersion / creationTimestamp 與整段 status
+     kubectl apply -f canary.yaml
+     kubectl set env deploy/<api>-canary WORKSPACE_PERF_TOOLS_CACHE=1 WORKSPACE_PERF_PROBE_COALESCE=1
+     kubectl scale deploy/<api> --replicas=<原數量 - 5>
+     ```
+   - **兩邊 label 完全一樣**（repo 裡的 `kubernetes/base` 就是 `app: rca-app` 兩邊相同）：不要另開 Deployment——
+     兩個 Deployment 會認領彼此的 pod（k8s 官方文件不建議 selector 重疊）。改用前後比較，整個 deployment 一起開：
+     ```sh
+     kubectl set env deploy/<api> WORKSPACE_PERF_TOOLS_CACHE=1 WORKSPACE_PERF_PROBE_COALESCE=1   # 會滾動重啟
+     ```
+     拿開之前同一時段（例如前一週的同一天）的 `perf-summary` 比。可信度比金絲雀差，因為每天的量不一樣。
 
 **確認做完**：
-- `rollout 後`：Kibana 搜 `message : "perf-summary"`，每個 pod 每分鐘一行，開頭是
-  `perf-summary: flags=tools_cache:off,probe_coalesce:off …`。**為什麼**：這行是比較的依據，也證明 pod 跑的是新版。
-  **沒出現的症狀**：那個 pod 還是舊版，或 `WORKSPACE_PERF_SUMMARY_S` 被設成 `0`。
-- 金絲雀開了之後：依 `flags=` 分兩組，比較 `cpu_s ÷ req`（每個請求的 CPU）、`5xx`、以及
-  `GET /api/a/{slug}/items/{item_id}/tree`、`…/tools` 的 `p95`。本機量到的參考（一個 process、40 人同時用）：
-  每個請求的 CPU 11.1–11.9 ms → 4.1–4.2 ms，檔案樹 p50 3398–3781 ms → 893–1011 ms，5xx 都是 0。
-- **收回**：拿掉那兩行 env、重啟那些 pod（或刪掉 `<api>-canary`、把原 deployment 的 replica 加回去）。不用重新發佈。
-- **全部打開**：金絲雀數字確定變好後，所有 pod 加那兩行 env。
+- `rollout 後`：Kibana 搜 `message : "perf-summary"`，每個 pod 每分鐘一行，形如
+  `2026-12-29 15:37:32,546 perf-summary: flags=tools_cache:off,probe_coalesce:off pid=… window_s=60 cpu_s=… req=… 5xx=… | GET /api/a/{slug}/items/{item_id}/tree n=… p50=… p95=… | GET …/tools … | …`。
+  **為什麼**：這行是比較的依據，也證明 pod 跑的是新版。**沒出現的症狀**：那個 pod 還是舊版，或 `WORKSPACE_PERF_SUMMARY_S` 被設成 `0`。
+- 開關打開之後：依 `flags=` 分兩組，比較 `cpu_s ÷ req`（每個請求的 CPU）、`5xx`、以及每一行都會列出的
+  `…/tree`、`…/tools` 的 `p95`（kubelet 的探針不計入）。本機量到的參考（一個 process、40 人同時用、關／開交錯各兩輪、
+  不含每輪第一個時間窗）：每個請求的 CPU 10.2 / 9.0 ms → 3.6 / 3.5 ms，檔案樹 p50 3781 / 3398 ms → 893 / 1011 ms，5xx 都是 0。
+- **收回**（`rollout 後`，任何時候發現開了之後 `5xx` 變多或 p95 變差）：
+  `kubectl set env deploy/<api>-canary WORKSPACE_PERF_TOOLS_CACHE- WORKSPACE_PERF_PROBE_COALESCE-`（會滾動重啟），
+  或直接 `kubectl delete -f canary.yaml` 再把原 deployment 的 replica 加回去。不用重新發佈。
+  **為什麼**：開關只在設了環境變數的 pod 上有作用，拿掉就回到和舊版相同的行為。**沒做的症狀**：那些 pod 繼續帶著出問題的開關。
+- **全部打開**（`rollout 後`，金絲雀至少跑過一個尖峰、數字確定變好）：
+  `kubectl set env deploy/<api> WORKSPACE_PERF_TOOLS_CACHE=1 WORKSPACE_PERF_PROBE_COALESCE=1`，
+  然後 `kubectl delete -f canary.yaml`、把原 deployment 的 replica 加回去。
+  **為什麼**：好處要全部 pod 都開才拿得到。**沒做的症狀**：只有金絲雀那幾個 pod 變快。
 
 **行為改變，沒有另外的開關**：每個 process 每分鐘多一行 log（`perf-summary`），只在那一分鐘有請求時才印。
 它走自己的 stdout handler，所以是純文字行、會夾在 ECS JSON 之間（和 `WORKSPACE_PERF_TRACE` 的行一樣）。
 不要這行就設 `WORKSPACE_PERF_SUMMARY_S=0`。
+
+---
 
 ## 附錄 A：資料回填的機制（specstar 為什麼不會自己補）
 

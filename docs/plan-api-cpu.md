@@ -17,8 +17,8 @@
 | sandbox-host process 的 CPU | 19–47% | 同上 |
 | host 的 `/healthz`（不做事的路由）在壓測中 | p50 2 ms、max 39 ms | `probe_host.py` |
 | `perf_trace` 把請求時間記在 sandbox 的比例 | 91% | `perf_summary.py` |
-| API 的 CPU 有多少在 `GET .../tools` | 31.1%（`item_tools`→`picker_units`→`builtin_tool_descriptions`） | `py-spy` |
-| 90 秒內 `exists` 探活次數 | 4870 | `perf_summary.py` |
+| API 的 CPU 有多少在 `GET .../tools` | 31.1%（`item_tools`→`picker_units`→`builtin_tool_descriptions`） | `py-spy`（1476 個樣本，其中 533 個取樣失敗、不在分母內） |
+| 90 秒內 `perf_trace` 記到的 `exists` 呼叫（只算超過 500 ms 的請求；探活 `exists(h, "/")` 之外也含查單一路徑的） | 4870 | `perf_summary.py` |
 
 讀法：host 早就回了，是 API 這一顆核心忙到沒空處理回應；`perf_trace` 的 sandbox 時間裡大部分是 API 自己在排隊。
 #1043 前後沒有差別，所以線上的變慢在 app 的程式碼裡找不到原因（本機沒有線上的 NFS、資料量、網路，那些量不到）。
@@ -32,7 +32,7 @@ JSON schema 只為了讀它的 description（同檔 `builtin_tool_names` 的 doc
 1. **不能搞壞任何東西，尤其是帶進破壞性的機制。**
 2. 其次才是解決問題。
 
-所以這次只做「結果跟現在一模一樣，只是少算或少問」的改動，而且**預設關閉**：新版上線、開關不開，行為與現在完全相同。
+所以這次只做「結果跟現在相同，只是少算或少問」的改動（P2 的例外見 D2：共用的答案最多早一次探活），而且**預設關閉**：新版上線、開關不開，行為與現在完全相同。
 
 ## 決定
 
@@ -58,6 +58,6 @@ JSON schema 只為了讀它的 description（同檔 `builtin_tool_names` 的 doc
   `function_tool`；開或關，回傳內容都和逐一重算的一樣（重算是對照組）。
 - **P2** D2：`WorkspaceFiles._warm` 的探活共用＋開關。測試：同一 item 同時多個操作只打一次 `exists`；探活結束後的下一個操作會再問；
   `SandboxNotFound` 時每個操作仍各自走原本的重建路；開關關時每個操作各問一次（跟現在一樣）。
-- **P3** D3：每分鐘一行 `perf-summary`。測試：內容（開關、CPU 秒數、請求數、5xx、p95）由真的請求算出；量測出錯不讓請求失敗。
-- **P4** 文件：`docs/migrations.md` 條目（兩步上線、金絲雀怎麼開、怎麼比較、怎麼收回）、`docs/configuration.md` 兩個開關、
+- **P3** D3：每分鐘一行 `perf-summary`。測試：真的 app 的請求會出現在那一行（開關、CPU 秒數、請求數、5xx）；百分位、5xx 的算法、串流只計次數用單元測試；量測出錯不讓請求、也不讓 app 啟動失敗。
+- **P4** 文件：`docs/migrations.md` 條目（兩步上線、金絲雀怎麼開、怎麼比較、怎麼收回）、`docs/configuration.md` 三個環境變數、
   本機用同一套壓測量開關開／關的差別，數字寫進 PR。

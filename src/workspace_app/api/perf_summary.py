@@ -39,6 +39,14 @@ ENV = "WORKSPACE_PERF_SUMMARY_S"
 DEFAULT_INTERVAL_S = 60.0
 #: How many routes the line names — the most answered ones.
 TOP_ROUTES = 6
+#: Named in every line that answered them, whatever else was busier: the two a
+#: canary is compared by (docs/migrations.md #pr-1045). A page open hits a dozen
+#: routes about equally, so a top-N list alone named them in under half the
+#: windows (review).
+ALWAYS_NAMED = (
+    "GET /api/a/{slug}/items/{item_id}/tree",
+    "GET /api/a/{slug}/items/{item_id}/tools",
+)
 #: Timings kept per route per window; a window this busy is summarised from
 #: its first this-many requests.
 _MAX_SAMPLES = 20_000
@@ -93,8 +101,11 @@ class PerfSummary:
         self._clock = clock
         self._cpu = cpu
         self._emit = emit or logger.info
-        self._start = clock()
-        self._cpu_start = self._read_cpu()
+        # The first window opens at the first request, not when the app is
+        # built: built-time CPU (boot, seeding) is no request's (review).
+        self._start = 0.0
+        self._cpu_start = 0.0
+        self._open = False
         self._requests = 0
         self._errors = 0
         self._ms: dict[str, list[float]] = {}
@@ -112,6 +123,8 @@ class PerfSummary:
     def observe(self, work: str, status: int, seconds: float | None) -> None:
         """One finished request. ``seconds`` is None for a stream: it counts,
         but its duration is how long someone watched, not a latency."""
+        if not self._open:
+            self._start, self._cpu_start, self._open = self._clock(), self._read_cpu(), True
         self._requests += 1
         if status >= 500:
             self._errors += 1
@@ -122,6 +135,8 @@ class PerfSummary:
                 samples.append(seconds * 1000)
 
     def maybe_emit(self) -> None:
+        if not self._open:
+            return
         now = self._clock()
         if now - self._start < self._interval:
             return
@@ -139,8 +154,12 @@ class PerfSummary:
             f"perf-summary: flags={perf_flags.describe()} pid={os.getpid()} "
             f"window_s={window_s:.0f} cpu_s={cpu_s:.1f} req={self._requests} 5xx={self._errors}"
         ]
-        busiest = sorted(self._count.items(), key=lambda kv: (-kv[1], kv[0]))[:TOP_ROUTES]
-        for work, n in busiest:
+        named = [(w, self._count[w]) for w in ALWAYS_NAMED if w in self._count]
+        rest = sorted(
+            ((w, n) for w, n in self._count.items() if w not in ALWAYS_NAMED),
+            key=lambda kv: (-kv[1], kv[0]),
+        )[:TOP_ROUTES]
+        for work, n in (*named, *rest):
             ms = sorted(self._ms.get(work, ()))
             if ms:
                 parts.append(f"{work} n={n} p50={_pct(ms, 0.5)} p95={_pct(ms, 0.95)}")
@@ -168,6 +187,7 @@ class PerfSummaryMiddleware:
         started = time.monotonic()
         status = 0
         stream = False
+        crashed = False
 
         async def watching_send(message: Any) -> None:
             nonlocal status, stream
@@ -178,12 +198,18 @@ class PerfSummaryMiddleware:
 
         try:
             await self.app(scope, receive, watching_send)
+        except Exception:
+            # The route raised: the 500 is sent further out, so no status
+            # reached here — and it is the server error that matters most.
+            crashed = True
+            raise
         finally:
             try:
                 seconds = None if stream else time.monotonic() - started
-                # No status = the answer never started (a disconnect, shutdown):
-                # it counts as a request, not as a server error (review).
-                self._summary.observe(_work(scope), status, seconds)
+                # No status and no exception = the answer never started (a
+                # disconnect, shutdown): a request, not a server error (review).
+                answered = status or (500 if crashed else 0)
+                self._summary.observe(_work(scope), answered, seconds)
                 self._summary.maybe_emit()
             except Exception:  # measuring must never fail a request
                 logger.warning("perf-summary: could not record a request", exc_info=True)

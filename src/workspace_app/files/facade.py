@@ -384,8 +384,8 @@ class WorkspaceFiles:
         `WORKSPACE_PERF_PROBE_COALESCE=1` (docs/plan-api-cpu.md P2), let an
         operation that asks while the same question is still out wait for THAT
         answer instead of sending its own. Opening an item page fires several
-        requests at once and each asked separately: 4870 probes in 90 s under
-        load.
+        requests at once and each asked separately (`perf_trace` counted 4870
+        `exists` calls in 90 s of slow requests under load, this one among them).
 
         What is shared is one call of the sandbox's ``exists`` — for the hosted
         sandbox that call is its own retry ladder against a busy host. So:
@@ -428,10 +428,8 @@ class WorkspaceFiles:
                 shared.task.cancel()
 
     def _probe_done(self, key: str, shared: _SharedProbe, done: asyncio.Future[bool]) -> None:
-        if self._probes.get(key) is shared:
+        if self._probes.get(key) is shared:  # a withdrawn one may have been replaced
             del self._probes[key]
-        if not done.cancelled():
-            done.exception()  # retrieved: every waiter may have given up
 
     #: The bound, as an attribute for readability at the use sites. Same value
     #: as the module-level one the free functions use — one number, two names.

@@ -211,3 +211,24 @@ async def test_a_caller_right_after_the_last_gave_up_gets_an_answer_not_a_cancel
         await gone
     sb.busy_first = False
     assert await files.read(WS, "/a.txt") == b"hello"  # no sleep in between
+
+
+async def test_a_withdrawn_question_finishing_late_does_not_remove_the_new_one(monkeypatch):
+    """The cancelled question's clean-up runs after a new one took its place; it
+    must remove only itself, or the next caller would start a third."""
+    monkeypatch.setenv(FLAG, "1")
+    sb, files, _ = await _setup()
+    gone = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)
+    gone.cancel()
+    await asyncio.sleep(0)  # `gone` gives up: the question is withdrawn and cancelled
+    # Created now, it registers its own question BEFORE the cancelled one has
+    # finished and run its clean-up.
+    second = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)  # the old one's clean-up has run by now
+    assert gone.cancelled()
+    third = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)
+    sb.release.set()
+    assert await asyncio.gather(second, third) == [b"hello", b"hello"]
+    assert sb.probes == 2

@@ -189,3 +189,63 @@ def test_kubernetes_probes_are_not_counted(monkeypatch, caplog):
         client.get("/apps")
     assert _lines(caplog), "no summary line was written"
     assert all("readyz" not in line for line in _lines(caplog))
+
+
+async def test_a_request_that_crashed_is_a_server_error():
+    """Review round 1 went too far: a route that raises reaches this middleware
+    with no status too (the 500 is sent further out), and it is the 5xx that
+    matters most."""
+    from workspace_app.api.perf_summary import PerfSummaryMiddleware
+
+    out: list[str] = []
+    now = [0.0]
+    s = PerfSummary(interval_s=60, clock=lambda: now[0], cpu=lambda: 0.0, emit=out.append)
+
+    async def crashes(scope, receive, send):  # noqa: ANN001
+        raise RuntimeError("boom")
+
+    async def _noop(_m):  # noqa: ANN001
+        return None
+
+    mw = PerfSummaryMiddleware(crashes, summary=s)
+    with pytest.raises(RuntimeError):
+        await mw({"type": "http", "method": "GET", "path": "/api/x", "headers": []}, None, _noop)
+    now[0] = 60.0
+    s.maybe_emit()
+    assert "5xx=1" in out[0]
+
+
+def test_the_file_tree_and_tools_are_always_named_when_answered():
+    """Review: a page open hits a dozen routes about equally, so a top-six list
+    named /tree or /tools in under half the windows — the two the runbook says
+    to compare."""
+    from workspace_app.api import perf_summary
+
+    out: list[str] = []
+    now = [0.0]
+    s = PerfSummary(interval_s=60, clock=lambda: now[0], cpu=lambda: 0.0, emit=out.append)
+    for i in range(10):
+        for _ in range(5):
+            s.observe(f"GET /api/a/{{slug}}/items/{{item_id}}/r{i}", 200, 0.1)
+    for route in perf_summary.ALWAYS_NAMED:
+        s.observe(route, 200, 0.1)
+    now[0] = 60.0
+    s.maybe_emit()
+    for route in perf_summary.ALWAYS_NAMED:
+        assert f"{route} n=1 " in out[0]
+
+
+def test_the_first_window_does_not_count_the_cpu_spent_starting_up():
+    """Review: the window began when the app was built, so every pod's first
+    line carried its boot CPU (and here, the seeding)."""
+    out: list[str] = []
+    now = [0.0]
+    cpu = [0.0]
+    s = PerfSummary(interval_s=60, clock=lambda: now[0], cpu=lambda: cpu[0], emit=out.append)
+    cpu[0] = 30.0  # booting
+    now[0] = 100.0
+    s.observe("GET /api/x", 200, 0.1)  # the first request
+    cpu[0] = 31.0
+    now[0] = 160.0
+    s.maybe_emit()
+    assert "cpu_s=1.0" in out[0] and "window_s=60" in out[0]
