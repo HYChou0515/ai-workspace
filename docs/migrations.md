@@ -3946,6 +3946,49 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
 ---
 
 
+### 2026-12-29 · #1045 API 少算、少問：內建工具說明算一次、同時的探活只問一次（都預設關）＋每分鐘一行 `perf-summary` {#pr-1045}
+
+**設定** — 沒有新的 config key。新增三個環境變數（`docs/configuration.md` §13）：
+- `WORKSPACE_PERF_TOOLS_CACHE`、`WORKSPACE_PERF_PROBE_COALESCE`：**預設關**。不設，新版的行為和舊版一模一樣；設成 `1` 才生效。
+  兩個都是「結果相同、只是少算或少問」：前者讓內建工具的說明只算一次，後者讓同一個 item 同一瞬間的
+  「沙盒還在嗎」共用一次詢問（不記住答案，沙盒不見時照樣重建）。
+- `WORKSPACE_PERF_SUMMARY_S`：每個 process 每幾秒印一行 `perf-summary`，預設 `60`；`0` = 不裝。
+
+**資料** — 不用 migrate。
+
+**k8s · CI 側**（兩步，`rollout 後` 才做第二步）：
+1. **全部 pod 換新版，三個環境變數都不加**（`rollout 前` 準備好新 image，照平常 rollout）。
+   **為什麼**：開關預設關，這一步什麼都沒變，只是每個 pod 開始印 `perf-summary`，先拿到一兩天的基準。
+   **沒做的症狀**：直接開金絲雀的話，金絲雀以外的 pod 還是舊版、沒有 `perf-summary`，兩組沒有同一把尺可比。
+2. **開金絲雀**（`rollout 後`，基準至少涵蓋一個尖峰時段）：讓少數 pod 帶
+   `WORKSPACE_PERF_TOOLS_CACHE=1`、`WORKSPACE_PERF_PROBE_COALESCE=1`，其他 pod 不變，總 pod 數不變。
+   用 k8s Deployment 的做法：
+   ```sh
+   kubectl get deploy <api> -o jsonpath='{.spec.selector.matchLabels}{"\n"}'   # 只印 label
+   kubectl get svc    <api> -o jsonpath='{.spec.selector}{"\n"}'
+   ```
+   service 的 label 比 deployment 少時：複製 deployment 成 `<api>-canary`，`replicas` 設少量、selector 與 pod
+   label 拿掉 service 沒有的那一個、換成 `track: canary`，容器 `env:` 加上那兩行，刪掉 `uid` / `resourceVersion` /
+   `creationTimestamp` / `status`；原 deployment 減掉同樣的 replica 數，再 `kubectl apply`。兩邊 label 完全一樣時
+   **先別做**——兩個 Deployment 會認領彼此的 pod（k8s 官方文件不建議 selector 重疊），改用你們部署系統讓一部分 pod
+   帶不同 env 的方式。
+   **為什麼**：同一段時間、同一批使用者下比較，數字才可信；出問題也只影響少數 pod。
+   **沒做的症狀**（直接全部打開）：看不出有沒有變好（每天的量不一樣），出問題時是全部 pod 一起。
+
+**確認做完**：
+- `rollout 後`：Kibana 搜 `message : "perf-summary"`，每個 pod 每分鐘一行，開頭是
+  `perf-summary: flags=tools_cache:off,probe_coalesce:off …`。**為什麼**：這行是比較的依據，也證明 pod 跑的是新版。
+  **沒出現的症狀**：那個 pod 還是舊版，或 `WORKSPACE_PERF_SUMMARY_S` 被設成 `0`。
+- 金絲雀開了之後：依 `flags=` 分兩組，比較 `cpu_s ÷ req`（每個請求的 CPU）、`5xx`、以及
+  `GET /api/a/{slug}/items/{item_id}/tree`、`…/tools` 的 `p95`。本機量到的參考（一個 process、40 人同時用）：
+  每個請求的 CPU 11.1–11.9 ms → 4.1–4.2 ms，檔案樹 p50 3398–3781 ms → 893–1011 ms，5xx 都是 0。
+- **收回**：拿掉那兩行 env、重啟那些 pod（或刪掉 `<api>-canary`、把原 deployment 的 replica 加回去）。不用重新發佈。
+- **全部打開**：金絲雀數字確定變好後，所有 pod 加那兩行 env。
+
+**行為改變，沒有另外的開關**：每個 process 每分鐘多一行 log（`perf-summary`），只在那一分鐘有請求時才印。
+它走自己的 stdout handler，所以是純文字行、會夾在 ECS JSON 之間（和 `WORKSPACE_PERF_TRACE` 的行一樣）。
+不要這行就設 `WORKSPACE_PERF_SUMMARY_S=0`。
+
 ## 附錄 A：資料回填的機制（specstar 為什麼不會自己補）
 
 有些升版會改變「資料在資料庫裡的儲存形狀」，但 **specstar 只在寫入當下**把一列的 `indexed_data`
