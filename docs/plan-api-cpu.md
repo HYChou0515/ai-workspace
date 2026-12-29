@@ -39,7 +39,7 @@ JSON schema 只為了讀它的 description（同檔 `builtin_tool_names` 的 doc
 | # | 決定 | 理由 |
 |---|---|---|
 | D1 | 內建工具說明算一次、之後重用（`WORKSPACE_PERF_TOOLS_CACHE=1` 才開） | 輸入是 import 時就固定的資料；回傳的是一份新的 dict，呼叫端改它不會改到快取 |
-| D2 | 同一個 item、同一瞬間的 `exists` 探活共用一個正在進行中的呼叫（`WORKSPACE_PERF_PROBE_COALESCE=1` 才開） | **不記住答案**：呼叫結束就丟，下一個操作重新問。`files/facade.py:345` 記著「每次都問」是刻意的，因為探活也是「沙盒不見就重建」的觸發點；共用同一次「進行中」的探活不改這件事——每個操作拿到的仍是它開始之後才問到的答案，`SandboxNotFound` 照樣交給每個操作各自去重建 |
+| D2 | 同一個 item、同一瞬間的 `exists` 探活共用一個正在進行中的呼叫（`WORKSPACE_PERF_PROBE_COALESCE=1` 才開） | **不記住答案**：呼叫結束就丟，下一個操作重新問。`files/facade.py:345` 記著「每次都問」是刻意的，因為探活也是「沙盒不見就重建」的觸發點；共用同一次「進行中」的探活不改這件事：晚到的操作拿到的是它到之前已經發出、還沒回來的那一次的答案（最早不超過一次探活的時間，等於網路慢一點），`SandboxNotFound` 照樣交給每個操作各自去重建 |
 | D3 | 每個 process 每分鐘印一行 `perf-summary`，預設開 | 不開 `perf_trace` 也能比較：開關狀態、這一分鐘用了幾秒 CPU、請求數、5xx 數、幾個主要路由的 p95。只多一行 log，不改任何行為；量測本身失敗不影響請求 |
 | D4 | 開關用環境變數（跟 `WORKSPACE_PERF_TRACE` 同一種） | 金絲雀只要在少數 pod 加 env，不必另一份 configmap；拿掉 env 重啟就回到原狀，不必重新發佈 |
 | D5 | 上線分兩步：先全部換新版、開關都關（拿到基準）；再開金絲雀 | 舊版沒有 `perf-summary`，兩組沒有同一把尺 |

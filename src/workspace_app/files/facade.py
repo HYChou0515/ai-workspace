@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import logging
 import time
 from collections import defaultdict
@@ -31,6 +32,7 @@ from typing import Protocol
 
 # Re-exported (`x as x`): these lived here before `filestore.batch`, and every
 # existing `from ..files.facade import …` keeps working.
+from .. import perf_flags
 from ..filestore.batch import abs_path as abs_path
 from ..filestore.batch import read_all as read_all
 from ..filestore.batch import read_all_existing as read_all_existing
@@ -293,6 +295,9 @@ class WorkspaceFiles:
         # shared-vol backend, whose durable is the FileStore snapshot with no
         # host-side reconcile, so a cold dir safely falls back to durable (#345).
         self._rebuild = rebuild
+        # docs/plan-api-cpu.md P2: the liveness question in flight per sandbox,
+        # gone the moment it is answered (`_probe`).
+        self._probes: dict[str, asyncio.Future[bool]] = {}
         # Per-(workspace, path) lock so a compare-and-swap (read → check →
         # write) is atomic against other writers going through this facade.
         self._locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -351,7 +356,7 @@ class WorkspaceFiles:
         # memo saved two probes per file save once the surrounding operation
         # counts came down — not a trade worth a live error path.
         try:
-            await self._sb.exists(handle, "/")  # SandboxNotFound = gone; SandboxBusy propagates
+            await self._probe(handle)  # SandboxNotFound = gone; SandboxBusy propagates
         except SandboxNotFound:
             # `wake=False`: a READ that lists many items (the schedules
             # overview) must not rebuild every reaped sandbox it touches. A
@@ -364,6 +369,37 @@ class WorkspaceFiles:
                 return None  # local shared-vol cold dir → durable snapshot (#345)
             handle = await self._rebuild(workspace_id)  # http: reaped but warm → rebuild
         return (self._sb, handle)
+
+    async def _probe(self, handle: SandboxHandle) -> None:
+        """Ask whether ``handle`` is alive — and, with
+        `WORKSPACE_PERF_PROBE_COALESCE=1` (docs/plan-api-cpu.md P2), let every
+        operation that asks while the same question is still out wait for THAT
+        answer instead of sending its own. Opening an item page fires several
+        requests at once and each asked separately: 4870 probes in 90 s under
+        load.
+
+        It is not a memo, which `_warm` explains why it must not be: the entry
+        goes the moment the answer is in, so the next operation asks again. A
+        joiner's answer is at most one probe old — no older than a slow network
+        would make it. An error reaches every waiter, so a `SandboxNotFound`
+        still sends each one down its own rebuild; and the question is shielded,
+        so a caller that gives up does not take it away from the rest."""
+        assert self._sb is not None
+        if not perf_flags.on(perf_flags.PROBE_COALESCE):
+            await self._sb.exists(handle, "/")
+            return
+        pending = self._probes.get(handle.id)
+        if pending is None:
+            pending = asyncio.ensure_future(self._sb.exists(handle, "/"))
+            self._probes[handle.id] = pending
+            pending.add_done_callback(functools.partial(self._probe_done, handle.id))
+        await asyncio.shield(pending)
+
+    def _probe_done(self, key: str, done: asyncio.Future[bool]) -> None:
+        if self._probes.get(key) is done:
+            del self._probes[key]
+        if not done.cancelled():
+            done.exception()  # retrieved: every waiter may have given up
 
     #: The bound, as an attribute for readability at the use sites. Same value
     #: as the module-level one the free functions use — one number, two names.
