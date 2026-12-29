@@ -20,6 +20,7 @@ import yaml
 from agents import FunctionTool, RunContextWrapper, ToolOutputImage, ToolOutputText, function_tool
 from specstar.types import ResourceIDNotFoundError
 
+from .. import perf_flags
 from ..files import ReadOnlyPath, WorkspaceFiles, WorkspaceFull, abs_path, rel_path
 from ..filestore.protocol import FileNotFound
 from ..kb.doc_resolve import DocResolution
@@ -4480,7 +4481,26 @@ def builtin_tool_descriptions() -> dict[str, str]:
     impl's docstring). One source for the tool catalog (#322) so the web picker
     and chat tool cards label tools off the same text the model sees, instead of
     a hand-kept FE map that drifts. Package-command descriptions are read
-    separately from the prebuilt bundles (``discover_packages``)."""
+    separately from the prebuilt bundles (``discover_packages``).
+
+    docs/plan-api-cpu.md P1: building them is a pydantic schema per tool, every
+    item page opened asks, and under load that was 31% of the API's CPU. With
+    `WORKSPACE_PERF_TOOLS_CACHE=1` they are built once — what they are built
+    from is fixed by the end of import (`_IMPLS`, and the two docstrings this
+    module rewrites at its top level) — and each caller gets its own copy, so
+    one that edits what it was handed cannot change the next caller's."""
+    if not perf_flags.on(perf_flags.TOOLS_CACHE):
+        return _build_builtin_tool_descriptions()
+    global _BUILTIN_DESCRIPTIONS
+    if _BUILTIN_DESCRIPTIONS is None:
+        _BUILTIN_DESCRIPTIONS = _build_builtin_tool_descriptions()
+    return dict(_BUILTIN_DESCRIPTIONS)
+
+
+_BUILTIN_DESCRIPTIONS: dict[str, str] | None = None
+
+
+def _build_builtin_tool_descriptions() -> dict[str, str]:
     return {
         name: (
             function_tool(
