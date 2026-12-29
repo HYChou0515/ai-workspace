@@ -137,3 +137,18 @@ async def test_a_stream_is_counted_but_not_timed():
     await mw({"type": "http", "method": "GET", "path": "/api/s", "headers": []}, None, _noop)
     assert s._requests == 1
     assert sum(len(v) for v in s._ms.values()) == 0
+
+
+def test_the_line_is_written_even_though_nothing_configures_logging(monkeypatch):
+    """The app configures Python logging nowhere, so an INFO line falls to the
+    stdlib's last-resort handler, which drops everything below WARNING — the
+    first live run printed not one summary. Its own stdout handler (the
+    `perf_trace` route) is what makes it reach the log."""
+    from workspace_app.api import perf_summary
+    from workspace_app.observability.stdout_log import OWN_HANDLER
+
+    monkeypatch.setenv("WORKSPACE_PERF_SUMMARY_S", "60")
+    _app()
+    log = logging.getLogger(perf_summary.__name__)
+    assert any(getattr(h, OWN_HANDLER, False) for h in log.handlers)
+    assert log.getEffectiveLevel() <= logging.INFO

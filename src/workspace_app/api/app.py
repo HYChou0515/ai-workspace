@@ -1675,6 +1675,7 @@ def create_app(
     # the yardstick a canary is compared by. Added last, so it is the
     # outermost middleware and a request's time includes waiting for the loop.
     if (summary_interval := perf_summary.interval_from_env()) > 0:
+        perf_summary.install_handler()
         app.add_middleware(
             perf_summary.PerfSummaryMiddleware,
             summary=perf_summary.PerfSummary(interval_s=summary_interval),

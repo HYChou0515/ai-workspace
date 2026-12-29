@@ -44,6 +44,20 @@ TOP_ROUTES = 6
 _MAX_SAMPLES = 20_000
 
 
+def install_handler() -> None:
+    """Give these lines their own stdout handler, as `perf_trace` does: the app
+    configures logging nowhere, so INFO falls to the stdlib's last-resort
+    handler, which drops everything below WARNING — the first live run printed
+    not one summary. `propagate` stays on, so a test's capture still sees them."""
+    from ..observability.stdout_log import install_own_handler
+
+    install_own_handler(logger, fmt="%(asctime)s %(message)s")
+    # Every time, not only when the handler is new: the helper returns early
+    # once one is there, and a level someone reset would silence the line
+    # again. Turning it off is `WORKSPACE_PERF_SUMMARY_S=0`.
+    logger.setLevel(logging.INFO)
+
+
 def interval_from_env() -> float:
     """The window, in seconds; 0 means off (also for anything unreadable)."""
     raw = os.environ.get(ENV)
