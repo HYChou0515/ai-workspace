@@ -1649,12 +1649,13 @@ def create_app(
     app.add_middleware(OpaqueOriginGuard)
 
     # Opt-in cost accounting for a slow request (WORKSPACE_PERF_TRACE=1). Added
-    # LAST so it wraps OUTERMOST and its wall clock covers the whole request,
-    # middleware included — otherwise the residual it reports would exclude the
-    # very queueing we are trying to see.
+    # after every other middleware but the perf-summary (below, which only
+    # times) so its wall clock covers the whole request, middleware included —
+    # otherwise the residual it reports would exclude the very queueing we are
+    # trying to see.
     # docs/plan-capacity-usage.md §6.1: count every request for the capacity
-    # dashboard. Inside the perf trace (below), which stays outermost for the
-    # reason it gives.
+    # dashboard. Inside the perf trace (below), which wraps it for the reason
+    # it gives.
     app.state.usage_recorder = usage_recorder
     if usage_recorder is not None:
         # The Apps ship with the image: their slugs are known now, for good.

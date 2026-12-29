@@ -222,6 +222,15 @@ class TreeListing:
     truncated: bool
 
 
+@dataclass
+class _SharedProbe:
+    """One liveness question in flight (docs/plan-api-cpu.md P2) and how many
+    operations are waiting on it."""
+
+    task: asyncio.Future[bool]
+    waiters: int = 0
+
+
 class WorkspaceFiles:
     def __init__(
         self,
@@ -297,7 +306,7 @@ class WorkspaceFiles:
         self._rebuild = rebuild
         # docs/plan-api-cpu.md P2: the liveness question in flight per sandbox,
         # gone the moment it is answered (`_probe`).
-        self._probes: dict[str, asyncio.Future[bool]] = {}
+        self._probes: dict[str, _SharedProbe] = {}
         # Per-(workspace, path) lock so a compare-and-swap (read → check →
         # write) is atomic against other writers going through this facade.
         self._locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -372,31 +381,54 @@ class WorkspaceFiles:
 
     async def _probe(self, handle: SandboxHandle) -> None:
         """Ask whether ``handle`` is alive — and, with
-        `WORKSPACE_PERF_PROBE_COALESCE=1` (docs/plan-api-cpu.md P2), let every
+        `WORKSPACE_PERF_PROBE_COALESCE=1` (docs/plan-api-cpu.md P2), let an
         operation that asks while the same question is still out wait for THAT
         answer instead of sending its own. Opening an item page fires several
         requests at once and each asked separately: 4870 probes in 90 s under
         load.
 
-        It is not a memo, which `_warm` explains why it must not be: the entry
-        goes the moment the answer is in, so the next operation asks again. A
-        joiner's answer is at most one probe old — no older than a slow network
-        would make it. An error reaches every waiter, so a `SandboxNotFound`
-        still sends each one down its own rebuild; and the question is shielded,
-        so a caller that gives up does not take it away from the rest."""
+        What is shared is one call of the sandbox's ``exists`` — for the hosted
+        sandbox that call is its own retry ladder against a busy host. So:
+
+        - It is not a memo, which `_warm` explains why it must not be: the entry
+          goes the moment the answer is in, and the next operation asks again.
+        - A joiner handed ``SandboxBusy`` asks for itself, as it always did: the
+          ladder it joined may have been on its last try, and the host may have
+          recovered since (review). Being alive and being gone are shared.
+        - ``SandboxNotFound`` reaches every waiter, so each still goes down its
+          own rebuild.
+        - A caller that gives up does not take the question away from the rest
+          (shielded); when the LAST one gives up, it is withdrawn and cancelled,
+          as each operation's own probe was."""
         assert self._sb is not None
         if not perf_flags.on(perf_flags.PROBE_COALESCE):
             await self._sb.exists(handle, "/")
             return
-        pending = self._probes.get(handle.id)
-        if pending is None:
-            pending = asyncio.ensure_future(self._sb.exists(handle, "/"))
-            self._probes[handle.id] = pending
-            pending.add_done_callback(functools.partial(self._probe_done, handle.id))
-        await asyncio.shield(pending)
+        key = handle.id
+        shared = self._probes.get(key)
+        joined = shared is not None
+        if shared is None:
+            shared = _SharedProbe(asyncio.ensure_future(self._sb.exists(handle, "/")))
+            self._probes[key] = shared
+            shared.task.add_done_callback(functools.partial(self._probe_done, key, shared))
+        shared.waiters += 1
+        try:
+            await asyncio.shield(shared.task)
+        except SandboxBusy:
+            if not joined:
+                raise
+            await self._sb.exists(handle, "/")  # its own question, as before
+        finally:
+            shared.waiters -= 1
+            if shared.waiters == 0 and not shared.task.done():
+                # Nobody is waiting: withdraw it first, so a caller arriving now
+                # starts a fresh question instead of joining a cancelled one.
+                if self._probes.get(key) is shared:
+                    del self._probes[key]
+                shared.task.cancel()
 
-    def _probe_done(self, key: str, done: asyncio.Future[bool]) -> None:
-        if self._probes.get(key) is done:
+    def _probe_done(self, key: str, shared: _SharedProbe, done: asyncio.Future[bool]) -> None:
+        if self._probes.get(key) is shared:
             del self._probes[key]
         if not done.cancelled():
             done.exception()  # retrieved: every waiter may have given up

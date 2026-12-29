@@ -31,7 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .. import perf_flags
-from ..capacity.middleware import _is_stream, _work
+from ..capacity.middleware import _is_probe, _is_stream, _work
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +159,10 @@ class PerfSummaryMiddleware:
         self._summary = summary
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
+        # A kubelet's probe is not a person waiting: `/readyz` answers 503 on a
+        # fresh pod until its backfill is done, which would read as the new
+        # version failing (review).
+        if scope["type"] != "http" or _is_probe(scope):
             await self.app(scope, receive, send)
             return
         started = time.monotonic()
@@ -178,7 +181,9 @@ class PerfSummaryMiddleware:
         finally:
             try:
                 seconds = None if stream else time.monotonic() - started
-                self._summary.observe(_work(scope), status or 500, seconds)
+                # No status = the answer never started (a disconnect, shutdown):
+                # it counts as a request, not as a server error (review).
+                self._summary.observe(_work(scope), status, seconds)
                 self._summary.maybe_emit()
             except Exception:  # measuring must never fail a request
                 logger.warning("perf-summary: could not record a request", exc_info=True)

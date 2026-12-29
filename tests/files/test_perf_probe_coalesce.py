@@ -122,3 +122,92 @@ async def test_one_caller_giving_up_does_not_cancel_the_question_for_the_others(
     with pytest.raises(asyncio.CancelledError):
         await first
     assert sb.probes == 1
+
+
+class _BusyThenFine(MockSandbox):
+    """The first liveness probe is held, then answers SandboxBusy (the host's
+    retry ladder ran out); every later probe answers at once — the host
+    recovered. Counts probes and remembers whether one was cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.probes = 0
+        self.release = asyncio.Event()
+        self.busy_first = True
+        self.cancelled = 0
+
+    async def exists(self, handle: SandboxHandle, path: str) -> bool:
+        if path == "/":
+            self.probes += 1
+            if self.probes == 1:
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    self.cancelled += 1
+                    raise
+                if self.busy_first:
+                    from workspace_app.sandbox.protocol import SandboxBusy
+
+                    raise SandboxBusy(handle.id)
+        return await super().exists(handle, path)
+
+
+async def _busy_setup():
+    sb = _BusyThenFine()
+    handle = await sb.create(SandboxSpec())
+    files = WorkspaceFiles(MemoryFileStore(), sandbox=sb, handle_for=_const(handle))
+    await MockSandbox.upload(sb, handle, b"hello", "/a.txt")
+    return sb, files
+
+
+async def test_a_joiner_handed_a_busy_answer_asks_for_itself_as_before(monkeypatch):
+    """Review: what is shared is the host client's whole retry ladder. An
+    operation that joined as it was running out would get its SandboxBusy —
+    where, asking for itself, it would have reached a host that had recovered."""
+    from workspace_app.sandbox.protocol import SandboxBusy
+
+    monkeypatch.setenv(FLAG, "1")
+    sb, files = await _busy_setup()
+    first = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)
+    second = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)
+    sb.release.set()
+    with pytest.raises(SandboxBusy):
+        await first  # its own ladder ran out: loud, as before
+    assert await second == b"hello"
+
+
+async def test_when_every_caller_gives_up_the_question_is_withdrawn(monkeypatch):
+    """Review: without this, a probe nobody waits for kept retrying a busy host
+    — the cancellation master's per-operation probe always had."""
+    monkeypatch.setenv(FLAG, "1")
+    sb, files = await _busy_setup()
+    callers = [asyncio.create_task(files.read(WS, "/a.txt")) for _ in range(2)]
+    await asyncio.sleep(0.01)
+    for c in callers:
+        c.cancel()
+    await asyncio.gather(*callers, return_exceptions=True)
+    await asyncio.sleep(0.01)
+    assert sb.cancelled == 1
+    # A caller that comes after starts a fresh question, not a cancelled one.
+    sb.busy_first = False
+    assert await files.read(WS, "/a.txt") == b"hello"
+    assert sb.probes == 2
+
+
+async def test_a_caller_right_after_the_last_gave_up_gets_an_answer_not_a_cancellation(
+    monkeypatch,
+):
+    """The withdrawn question is still cancelling for a moment; a caller in that
+    moment must start its own, not join one that is about to raise
+    CancelledError at someone who never cancelled anything."""
+    monkeypatch.setenv(FLAG, "1")
+    sb, files = await _busy_setup()
+    gone = asyncio.create_task(files.read(WS, "/a.txt"))
+    await asyncio.sleep(0.01)
+    gone.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await gone
+    sb.busy_first = False
+    assert await files.read(WS, "/a.txt") == b"hello"  # no sleep in between

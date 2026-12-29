@@ -36,6 +36,7 @@ def _lines(caplog) -> list[str]:
 def test_the_running_app_reports_the_requests_it_answered(monkeypatch, caplog):
     monkeypatch.setenv("WORKSPACE_PERF_SUMMARY_S", "0.000001")
     monkeypatch.setenv("WORKSPACE_PERF_TOOLS_CACHE", "1")
+    monkeypatch.delenv("WORKSPACE_PERF_PROBE_COALESCE", raising=False)  # whatever the shell has
     caplog.set_level(logging.INFO, logger="workspace_app.api.perf_summary")
     with TestClient(_app()) as client:
         for _ in range(3):
@@ -152,3 +153,39 @@ def test_the_line_is_written_even_though_nothing_configures_logging(monkeypatch)
     log = logging.getLogger(perf_summary.__name__)
     assert any(getattr(h, OWN_HANDLER, False) for h in log.handlers)
     assert log.getEffectiveLevel() <= logging.INFO
+
+
+async def test_an_answer_never_started_is_not_counted_as_a_server_error():
+    """Review: a request cut off before any response (a disconnect, shutdown)
+    has no status — it happened, but no server error was answered."""
+    from workspace_app.api.perf_summary import PerfSummaryMiddleware
+
+    out: list[str] = []
+    now = [0.0]
+    s = PerfSummary(interval_s=60, clock=lambda: now[0], cpu=lambda: 0.0, emit=out.append)
+
+    async def says_nothing(scope, receive, send):  # noqa: ANN001
+        return None
+
+    async def _noop(_m):  # noqa: ANN001
+        return None
+
+    mw = PerfSummaryMiddleware(says_nothing, summary=s)
+    await mw({"type": "http", "method": "GET", "path": "/api/x", "headers": []}, None, _noop)
+    now[0] = 60.0
+    s.maybe_emit()
+    assert "req=1" in out[0] and "5xx=0" in out[0]
+
+
+def test_kubernetes_probes_are_not_counted(monkeypatch, caplog):
+    """Review: a pod's readiness probe answers 503 until its backfill is done —
+    counted, it would read as the new version failing on every fresh pod."""
+    monkeypatch.setenv("WORKSPACE_PERF_SUMMARY_S", "0.000001")
+    caplog.set_level(logging.INFO, logger="workspace_app.api.perf_summary")
+    with TestClient(_app()) as client:
+        for _ in range(3):
+            client.get("/readyz", headers={"user-agent": "kube-probe/1.30"})
+        client.get("/apps")
+        client.get("/apps")
+    assert _lines(caplog), "no summary line was written"
+    assert all("readyz" not in line for line in _lines(caplog))
