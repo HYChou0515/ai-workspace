@@ -3991,7 +3991,8 @@ HOME 也本來就依 item 固定，所以不改 pnpm 的 store。
   不含每輪第一個時間窗）：每個請求的 CPU 10.2 / 9.0 ms → 3.6 / 3.5 ms，檔案樹 p50 3781 / 3398 ms → 893 / 1011 ms，5xx 都是 0。
 - **收回**（`rollout 後`，任何時候發現開了之後 `5xx` 變多或 p95 變差）：
   `kubectl set env deploy/<api>-canary WORKSPACE_PERF_TOOLS_CACHE- WORKSPACE_PERF_PROBE_COALESCE-`（會滾動重啟），
-  或直接 `kubectl delete -f canary.yaml` 再把原 deployment 的 replica 加回去。不用重新發佈。
+  或直接 `kubectl delete -f canary.yaml` 再把原 deployment 的 replica 加回去；兩邊 label 相同、整個 deployment 一起開的話是
+  `kubectl set env deploy/<api> WORKSPACE_PERF_TOOLS_CACHE- WORKSPACE_PERF_PROBE_COALESCE-`。不用重新發佈。
   **為什麼**：開關只在設了環境變數的 pod 上有作用，拿掉就回到和舊版相同的行為。**沒做的症狀**：那些 pod 繼續帶著出問題的開關。
 - **全部打開**（`rollout 後`，金絲雀至少跑過一個尖峰、數字確定變好）：
   `kubectl set env deploy/<api> WORKSPACE_PERF_TOOLS_CACHE=1 WORKSPACE_PERF_PROBE_COALESCE=1`，

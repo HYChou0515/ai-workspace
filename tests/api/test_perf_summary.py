@@ -249,3 +249,21 @@ def test_the_first_window_does_not_count_the_cpu_spent_starting_up():
     now[0] = 160.0
     s.maybe_emit()
     assert "cpu_s=1.0" in out[0] and "window_s=60" in out[0]
+
+
+def test_the_always_named_routes_are_routes_the_app_really_has():
+    """Pinned against the app, not against the constant: a typo, or an empty
+    list, would otherwise name nothing and pass (review round 2)."""
+    from fastapi.routing import APIRoute
+
+    from workspace_app.api import perf_summary
+
+    templates = {
+        f"{method} {r.path}"
+        for r in _app().routes
+        if isinstance(r, APIRoute)
+        for method in r.methods
+    }
+    assert "GET /api/a/{slug}/items/{item_id}/tree" in perf_summary.ALWAYS_NAMED
+    assert "GET /api/a/{slug}/items/{item_id}/tools" in perf_summary.ALWAYS_NAMED
+    assert set(perf_summary.ALWAYS_NAMED) <= templates
