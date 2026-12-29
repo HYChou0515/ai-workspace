@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import logging
 import time
 from collections import defaultdict
@@ -31,6 +32,7 @@ from typing import Protocol
 
 # Re-exported (`x as x`): these lived here before `filestore.batch`, and every
 # existing `from ..files.facade import …` keeps working.
+from .. import perf_flags
 from ..filestore.batch import abs_path as abs_path
 from ..filestore.batch import read_all as read_all
 from ..filestore.batch import read_all_existing as read_all_existing
@@ -220,6 +222,15 @@ class TreeListing:
     truncated: bool
 
 
+@dataclass
+class _SharedProbe:
+    """One liveness question in flight (docs/plan-api-cpu.md P2) and how many
+    operations are waiting on it."""
+
+    task: asyncio.Future[bool]
+    waiters: int = 0
+
+
 class WorkspaceFiles:
     def __init__(
         self,
@@ -293,6 +304,9 @@ class WorkspaceFiles:
         # shared-vol backend, whose durable is the FileStore snapshot with no
         # host-side reconcile, so a cold dir safely falls back to durable (#345).
         self._rebuild = rebuild
+        # docs/plan-api-cpu.md P2: the liveness question in flight per sandbox,
+        # gone the moment it is answered (`_probe`).
+        self._probes: dict[str, _SharedProbe] = {}
         # Per-(workspace, path) lock so a compare-and-swap (read → check →
         # write) is atomic against other writers going through this facade.
         self._locks: dict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -351,7 +365,7 @@ class WorkspaceFiles:
         # memo saved two probes per file save once the surrounding operation
         # counts came down — not a trade worth a live error path.
         try:
-            await self._sb.exists(handle, "/")  # SandboxNotFound = gone; SandboxBusy propagates
+            await self._probe(handle)  # SandboxNotFound = gone; SandboxBusy propagates
         except SandboxNotFound:
             # `wake=False`: a READ that lists many items (the schedules
             # overview) must not rebuild every reaped sandbox it touches. A
@@ -364,6 +378,58 @@ class WorkspaceFiles:
                 return None  # local shared-vol cold dir → durable snapshot (#345)
             handle = await self._rebuild(workspace_id)  # http: reaped but warm → rebuild
         return (self._sb, handle)
+
+    async def _probe(self, handle: SandboxHandle) -> None:
+        """Ask whether ``handle`` is alive — and, with
+        `WORKSPACE_PERF_PROBE_COALESCE=1` (docs/plan-api-cpu.md P2), let an
+        operation that asks while the same question is still out wait for THAT
+        answer instead of sending its own. Opening an item page fires several
+        requests at once and each asked separately (`perf_trace` counted 4870
+        `exists` calls in 90 s of slow requests under load, this one among them).
+
+        What is shared is one call of the sandbox's ``exists`` — for the hosted
+        sandbox that call is its own retry ladder against a busy host. So:
+
+        - It is not a memo, which `_warm` explains why it must not be: the entry
+          goes the moment the answer is in, and the next operation asks again.
+        - A joiner handed ``SandboxBusy`` asks for itself, as it always did: the
+          ladder it joined may have been on its last try, and the host may have
+          recovered since (review). Being alive and being gone are shared.
+        - ``SandboxNotFound`` reaches every waiter, so each still goes down its
+          own rebuild.
+        - A caller that gives up does not take the question away from the rest
+          (shielded); when the LAST one gives up, it is withdrawn and cancelled,
+          as each operation's own probe was."""
+        assert self._sb is not None
+        if not perf_flags.on(perf_flags.PROBE_COALESCE):
+            await self._sb.exists(handle, "/")
+            return
+        key = handle.id
+        shared = self._probes.get(key)
+        joined = shared is not None
+        if shared is None:
+            shared = _SharedProbe(asyncio.ensure_future(self._sb.exists(handle, "/")))
+            self._probes[key] = shared
+            shared.task.add_done_callback(functools.partial(self._probe_done, key, shared))
+        shared.waiters += 1
+        try:
+            await asyncio.shield(shared.task)
+        except SandboxBusy:
+            if not joined:
+                raise
+            await self._sb.exists(handle, "/")  # its own question, as before
+        finally:
+            shared.waiters -= 1
+            if shared.waiters == 0 and not shared.task.done():
+                # Nobody is waiting: withdraw it first, so a caller arriving now
+                # starts a fresh question instead of joining a cancelled one.
+                if self._probes.get(key) is shared:
+                    del self._probes[key]
+                shared.task.cancel()
+
+    def _probe_done(self, key: str, shared: _SharedProbe, done: asyncio.Future[bool]) -> None:
+        if self._probes.get(key) is shared:  # a withdrawn one may have been replaced
+            del self._probes[key]
 
     #: The bound, as an attribute for readability at the use sites. Same value
     #: as the module-level one the free functions use — one number, two names.

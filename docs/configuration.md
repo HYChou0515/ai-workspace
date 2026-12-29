@@ -142,6 +142,7 @@ uv run python -m workspace_app            # API + SPA 一起跑在 127.0.0.1:800
 | **模型會塞車 → 自動切備援** | preset 加 `fallbacks: [...]`；全域門檻在 `failover.*`（[§11](#11-忙碌時的-llm-備援failover)） |
 | **長時間 exec 不要被砍** | `sandbox.exec_timeout: 0` + 設 `sandbox.log_timeout`（idle 上限） |
 | **關/搬 LLM 呼叫記錄** | 環境變數 `WORKSPACE_LLM_LOG=0` 或 `observability.llm_log.dir` |
+| **API 一顆核心滿、頁面慢** | 環境變數 `WORKSPACE_PERF_TOOLS_CACHE=1`、`WORKSPACE_PERF_PROBE_COALESCE=1`，先在少數 pod 開、用 `perf-summary` 比較（[§13](#13-環境變數重點)、[migrations #pr-1045](migrations.md#pr-1045)） |
 
 ---
 
@@ -857,6 +858,9 @@ trace/span，內容含送進模型的完整對話；以及 #407 的儲存統計�
 | `WORKSPACE_AGENT_STREAM` | `0` = 非串流逃生門（agent 一次抓完整回應，不逐字串流） |
 | `WORKSPACE_TOOLS_DIR` | 預建工具包目錄（等同 `tools` 區塊；`prebuilt` 模式的產物路徑） |
 | `WORKSPACE_VIEW_PLUGINS_DIR` | runtime view plugin 目錄；`view_plugins.dir` 有填時以設定為準 |
+| `WORKSPACE_PERF_TOOLS_CACHE` | `1` = 內建工具的說明只算一次、之後重用（預設關）。結果和關閉時相同，只是不再每開一次頁面就重建每個工具的 schema（[plan-api-cpu](plan-api-cpu.md)） |
+| `WORKSPACE_PERF_PROBE_COALESCE` | `1` = 同一個 item 同一瞬間的「沙盒還在嗎」共用一次正在進行的詢問（預設關）。不記住答案，沙盒不見時照樣重建 |
+| `WORKSPACE_PERF_SUMMARY_S` | 每個 process 每幾秒印一行 `perf-summary`（開關狀態、CPU 秒數、請求數、5xx、主要路由 p50/p95），預設 `60`；`0` = 不裝。用來比較開關開／關的 pod |
 | `KB_EMBED_DIM` | **嵌入維度**（明確指定，優先最高）。設錯會毀掉向量欄 |
 | `KB_EMBED_MODEL` | 沒設 `KB_EMBED_DIM` 時，用模型名去內建表推維度（單旋鈕設法） |
 | `KB_CODE_EMBED_MODEL` | 同上，code 專用嵌入的維度來源 |

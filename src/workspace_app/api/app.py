@@ -105,7 +105,7 @@ from ..workflow.schedule_bindings import (
 from ..workflow.triggers import ScanLease, SpecstarTriggerStore, register_trigger_store
 from ..workflow.user_schedule_sweep import DEFAULT_MAX_ROWS, UserScheduleSweeper
 from ..workflow.user_schedules import ITEM_SCHEDULES_PATH, SchedulePolicy
-from . import perf_trace
+from . import perf_summary, perf_trace
 from .activity import ActivityLog
 from .agent_progress import make_relay
 from .capability_routes import register_capability_routes
@@ -1649,12 +1649,13 @@ def create_app(
     app.add_middleware(OpaqueOriginGuard)
 
     # Opt-in cost accounting for a slow request (WORKSPACE_PERF_TRACE=1). Added
-    # LAST so it wraps OUTERMOST and its wall clock covers the whole request,
-    # middleware included — otherwise the residual it reports would exclude the
-    # very queueing we are trying to see.
+    # after every other middleware but the perf-summary (below, which only
+    # times) so its wall clock covers the whole request, middleware included —
+    # otherwise the residual it reports would exclude the very queueing we are
+    # trying to see.
     # docs/plan-capacity-usage.md §6.1: count every request for the capacity
-    # dashboard. Inside the perf trace (below), which stays outermost for the
-    # reason it gives.
+    # dashboard. Inside the perf trace (below), which wraps it for the reason
+    # it gives.
     app.state.usage_recorder = usage_recorder
     if usage_recorder is not None:
         # The Apps ship with the image: their slugs are known now, for good.
@@ -1670,6 +1671,16 @@ def create_app(
     if perf_trace.enabled():
         perf_trace.install(spec, sandbox)
         app.add_middleware(perf_trace.PerfTraceMiddleware)
+
+    # docs/plan-api-cpu.md P3: one `perf-summary` line per process per minute,
+    # the yardstick a canary is compared by. Added last, so it is the
+    # outermost middleware and a request's time includes waiting for the loop.
+    if (summary_interval := perf_summary.interval_from_env()) > 0:
+        perf_summary.install_handler()
+        app.add_middleware(
+            perf_summary.PerfSummaryMiddleware,
+            summary=perf_summary.PerfSummary(interval_s=summary_interval),
+        )
 
     @app.exception_handler(ReadOnlyPath)
     async def _readonly_refused(_request: Request, exc: Exception) -> JSONResponse:
