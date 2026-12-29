@@ -105,7 +105,7 @@ from ..workflow.schedule_bindings import (
 from ..workflow.triggers import ScanLease, SpecstarTriggerStore, register_trigger_store
 from ..workflow.user_schedule_sweep import DEFAULT_MAX_ROWS, UserScheduleSweeper
 from ..workflow.user_schedules import ITEM_SCHEDULES_PATH, SchedulePolicy
-from . import perf_trace
+from . import perf_summary, perf_trace
 from .activity import ActivityLog
 from .agent_progress import make_relay
 from .capability_routes import register_capability_routes
@@ -1670,6 +1670,15 @@ def create_app(
     if perf_trace.enabled():
         perf_trace.install(spec, sandbox)
         app.add_middleware(perf_trace.PerfTraceMiddleware)
+
+    # docs/plan-api-cpu.md P3: one `perf-summary` line per process per minute,
+    # the yardstick a canary is compared by. Added last, so it is the
+    # outermost middleware and a request's time includes waiting for the loop.
+    if (summary_interval := perf_summary.interval_from_env()) > 0:
+        app.add_middleware(
+            perf_summary.PerfSummaryMiddleware,
+            summary=perf_summary.PerfSummary(interval_s=summary_interval),
+        )
 
     @app.exception_handler(ReadOnlyPath)
     async def _readonly_refused(_request: Request, exc: Exception) -> JSONResponse:
